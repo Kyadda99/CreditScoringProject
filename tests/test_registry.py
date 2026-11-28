@@ -14,6 +14,7 @@ import pytest
 from sklearn.linear_model import LogisticRegression
 
 import registry as registry_module
+from conftest import mlflow_experiment
 from registry import (
     BUNDLE_ARTIFACT_PATH,
     PRODUCTION_ALIAS,
@@ -30,13 +31,14 @@ _Y = np.array([0, 0, 1, 1])
 
 
 @pytest.fixture()
-def tracking(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+def tracking(
+    mlflow_backend: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> str:
     """An MLflow backend isolated to a single test."""
-    uri = f"sqlite:///{(tmp_path / 'test.db').as_posix()}"
-    monkeypatch.setattr(registry_module, "MLFLOW_TRACKING_URI", uri)
-    mlflow.set_tracking_uri(uri)
+    monkeypatch.setattr(registry_module, "MLFLOW_TRACKING_URI", mlflow_backend)
+    mlflow_experiment("test-registry", tmp_path / "artifacts")
     mlflow.set_experiment("test-registry")
-    return uri
+    return mlflow_backend
 
 
 def _logged_run() -> str:

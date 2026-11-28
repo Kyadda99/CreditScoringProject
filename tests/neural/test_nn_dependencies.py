@@ -29,6 +29,23 @@ def test_torch_lives_in_the_nn_group() -> None:
     }
 
 
+def _names(group: str) -> set[str]:
+    return {
+        re.split(r"[<>=!~\[; ]", requirement, maxsplit=1)[0].lower()
+        for requirement in PYPROJECT["dependency-groups"][group]
+    }
+
+
+def test_training_group_has_matplotlib_for_the_plots() -> None:
+    """Training plots its curves; without matplotlib it fails after the fit."""
+    assert "matplotlib" in _names("training")
+
+
+def test_nn_group_stays_free_of_training_only_packages() -> None:
+    """The serving image installs `nn` alone, so it must not pull these in."""
+    assert _names("nn") & {"matplotlib", "mlflow", "prefect"} == set()
+
+
 # Settings that change what `uv export` resolves, or that uv refuses together
 # with --frozen (CI sets UV_LOCKED). --frozen stays, so the lock is never
 # rewritten by a test.

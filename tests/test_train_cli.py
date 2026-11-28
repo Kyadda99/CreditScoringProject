@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 import pytest
 
 from settings import TrainingSettings
@@ -49,3 +51,20 @@ def test_engineered_flag_defaults_to_the_setting() -> None:
     on = build_parser(TrainingSettings(engineered=True))
     assert on.parse_args([]).engineered is True
     assert on.parse_args(["--no-engineered"]).engineered is False
+
+
+def test_cli_logs_info_even_after_prefect_configured_logging(
+    monkeypatch: pytest.MonkeyPatch, restore_root_logging: logging.Logger
+) -> None:
+    """Whatever imported Prefect first, `cs-train` must show its INFO lines."""
+    import flows
+    import train
+
+    root = restore_root_logging
+    root.setLevel(logging.WARNING)
+    calls: list[dict] = []
+    monkeypatch.setattr(flows, "training_pipeline", lambda **kw: calls.append(kw))
+    monkeypatch.setattr("sys.argv", ["cs-train", "--no-register"])
+    train.cli()
+    assert root.level == logging.INFO
+    assert calls[0]["register_champion"] is False

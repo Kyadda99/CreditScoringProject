@@ -68,7 +68,20 @@ def test_readme_links_point_at_tracked_files() -> None:
     assert missing == []
 
 
+def _names_script(readme: str, name: str) -> bool:
+    """Whether `name` appears whole; `cs-train-text` does not count as `cs-train`."""
+    return re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", readme) is not None
+
+
 def test_readme_names_every_project_script() -> None:
     scripts = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["project"]
     readme = _readme()
-    assert [name for name in scripts["scripts"] if name not in readme] == []
+    assert [
+        name for name in scripts["scripts"] if not _names_script(readme, name)
+    ] == []
+
+
+def test_a_longer_script_name_does_not_count_for_a_shorter_one() -> None:
+    assert not _names_script("uv run cs-train-text", "cs-train")
+    assert _names_script("uv run cs-train  # grid", "cs-train")
+    assert _names_script("`cs-train`.", "cs-train")

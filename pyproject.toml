@@ -40,6 +40,7 @@ cs-serve = "api.app:main"
 cs-synthetic-artifact = "synthetic_artifact:main"
 cs-nn-download-text = "nn.text_data:main"
 cs-nn-download-documents = "nn.documents_data:main"
+cs-train-text = "nn.flows:text_main"
 
 [dependency-groups]
 # Dev-only tooling. uv installs these by default with `uv sync`;
@@ -75,6 +76,8 @@ training = [
     "prefect>=3.8.7",
     # Reads the document-image parquet files; mlflow already depends on it.
     "pyarrow>=18.0",
+    # Learning curves and confusion matrices; training imports it directly.
+    "matplotlib>=3.11.1",
 ]
 
 # Neural networks: document CNN and text LSTM. Never in [project] dependencies,

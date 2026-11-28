@@ -55,7 +55,6 @@ from strategies import get_estimator_strategy, get_imbalance_strategy
 from train import write_feature_schema
 from trainer import ModelTrainer
 
-logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
 
 N_TRIALS = 30
@@ -313,6 +312,8 @@ def tune(
 def cli() -> None:
     """Entry point for `uv run cs-tune`."""
     import argparse
+
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 
     parser = argparse.ArgumentParser(description="Tune the champion hyperparameters.")
     parser.add_argument("--trials", type=int, default=N_TRIALS)

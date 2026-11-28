@@ -41,7 +41,6 @@ from registry import (
 )
 from settings import TrainingSettings, get_training_settings
 
-logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
 
 GRID_EXPERIMENT_NAME = "credit-scoring-phase3"
@@ -239,6 +238,11 @@ def promote_champion(
 
 def cli() -> None:
     """Entry point for `uv run cs-train`; runs the Prefect flow."""
+    # force=True: importing Prefect first leaves its handler on the root logger
+    # at WARNING, and a plain basicConfig would then do nothing.
+    logging.basicConfig(
+        level=logging.INFO, format="%(levelname)s %(message)s", force=True
+    )
     # Local import: `flows` imports this module, so a top-level import would
     # close a cycle.
     from flows import training_pipeline

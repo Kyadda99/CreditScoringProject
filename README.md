@@ -124,11 +124,12 @@ rules](https://www.kaggle.com/competitions/home-credit-default-risk/rules)
 accepted in a browser. Without the second, the API returns 403 even with valid
 keys.
 
-**Neural-network data** (the document CNN and the description LSTM):
+**Neural networks** (the document CNN and the description LSTM), data and training:
 
 ```bash
 uv run cs-nn-download-text       # Lending Club descriptions -> data/raw/lending_club/
 uv run cs-nn-download-documents  # RVL-CDIP subset -> data/processed/documents/ as PNG
+uv run cs-train-text             # Prefect flow: TF-IDF baseline + LSTM -> models/nn/text_lstm.pt
 ```
 
 `uv sync` installs PyTorch from the CUDA 13.0 index on Windows and from the

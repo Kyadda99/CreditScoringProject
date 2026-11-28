@@ -20,7 +20,7 @@ from mlflow.entities.model_registry import ModelVersion
 from mlflow.exceptions import MlflowException
 from sklearn.pipeline import Pipeline
 
-from artifact import DEFAULT_ARTIFACT_PATH, load_bundle, save_bundle
+from artifact import ARTIFACT_FILENAME, DEFAULT_ARTIFACT_PATH, load_bundle, save_bundle
 from config import MLFLOW_TRACKING_URI
 
 logger = logging.getLogger(__name__)
@@ -41,7 +41,7 @@ finds nothing to register.
 BUNDLE_ARTIFACT_PATH = "bundle"
 """Artifact directory holding the `Bundle` inside the run."""
 
-BUNDLE_FILENAME = "pipeline.joblib"
+BUNDLE_FILENAME = ARTIFACT_FILENAME
 """Artifact file name inside the `bundle/` directory."""
 
 SERIALIZATION_FORMAT = "cloudpickle"

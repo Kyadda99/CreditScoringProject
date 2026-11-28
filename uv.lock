@@ -1066,6 +1066,7 @@ nn = [
 training = [
     { name = "imbalanced-learn" },
     { name = "kagglehub" },
+    { name = "matplotlib" },
     { name = "mlflow" },
     { name = "optuna" },
     { name = "optuna-integration", extra = ["mlflow"] },
@@ -1112,6 +1113,7 @@ nn = [
 training = [
     { name = "imbalanced-learn", specifier = ">=0.14.2" },
     { name = "kagglehub", specifier = ">=1.0.1" },
+    { name = "matplotlib", specifier = ">=3.11.1" },
     { name = "mlflow", specifier = ">=2.16" },
     { name = "optuna", specifier = ">=4.9.0" },
     { name = "optuna-integration", extras = ["mlflow"], specifier = ">=4.9.0" },

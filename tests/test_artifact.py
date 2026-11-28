@@ -7,9 +7,11 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+import sklearn
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import Pipeline
 
+import artifact as artifact_module
 from artifact import Bundle, load_bundle, save_bundle
 from config import FeatureGroups
 from preprocessing import build_preprocessor
@@ -74,7 +76,45 @@ def test_round_trip_preserves_metadata(
 ) -> None:
     metadata = {"roc_auc": 0.74, "rows_train": 246008}
     path = save_bundle(fitted_pipeline, groups, groups, metadata, tmp_path / "m.joblib")
-    assert load_bundle(path).metadata == metadata
+    assert metadata.items() <= load_bundle(path).metadata.items()
+
+
+def test_save_stamps_the_sklearn_version_and_time(
+    tmp_path: Path, fitted_pipeline: Pipeline, groups: FeatureGroups
+) -> None:
+    path = save_bundle(fitted_pipeline, groups, groups, {}, tmp_path / "m.joblib")
+    metadata = load_bundle(path).metadata
+    assert metadata["sklearn_version"] == sklearn.__version__
+    assert "T" in metadata["trained_at"]
+
+
+def test_save_keeps_stamps_the_caller_set(
+    tmp_path: Path, fitted_pipeline: Pipeline, groups: FeatureGroups
+) -> None:
+    stamps = {"sklearn_version": "1.0", "trained_at": "2026-01-01T00:00:00+00:00"}
+    path = save_bundle(fitted_pipeline, groups, groups, stamps, tmp_path / "m.joblib")
+    assert stamps.items() <= load_bundle(path).metadata.items()
+
+
+def test_failed_save_leaves_the_previous_artifact_intact(
+    tmp_path: Path,
+    fitted_pipeline: Pipeline,
+    groups: FeatureGroups,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = save_bundle(
+        fitted_pipeline, groups, groups, {"run": 1}, tmp_path / "m.joblib"
+    )
+
+    def broken_dump(value: object, target: Path) -> None:
+        Path(target).write_bytes(b"partial")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(artifact_module.joblib, "dump", broken_dump)
+    with pytest.raises(OSError, match="disk full"):
+        save_bundle(fitted_pipeline, groups, groups, {"run": 2}, path)
+    assert load_bundle(path).metadata["run"] == 1
+    assert list(tmp_path.iterdir()) == [path]
 
 
 def test_save_creates_missing_parent_directories(

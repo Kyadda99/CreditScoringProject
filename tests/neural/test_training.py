@@ -1,0 +1,461 @@
+"""Shared training loop: early stopping, fit, evaluate and the plots."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+import torch
+from torch import Tensor, nn
+from torch.optim.lr_scheduler import ReduceLROnPlateau
+from torch.utils.data import DataLoader, TensorDataset
+
+from nn.training import (
+    EarlyStopping,
+    EpochRecord,
+    classification_scores,
+    evaluate,
+    evaluate_with_predictions,
+    fit,
+    mlflow_epoch_logger,
+    mlflow_run,
+    plot_confusion_matrix,
+    plot_learning_curves,
+    predict,
+    write_test_report,
+)
+
+CPU = torch.device("cpu")
+
+
+def _fill(model: nn.Module, value: float) -> None:
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.fill_(value)
+
+
+def test_stops_exactly_patience_epochs_after_the_best(tmp_path: Path) -> None:
+    model = nn.Linear(2, 2)
+    stopper = EarlyStopping(patience=3, checkpoint_path=tmp_path / "best.pt")
+    decisions = []
+    for epoch, loss in enumerate([1.0, 0.5, 0.6, 0.7, 0.8], start=1):
+        _fill(model, float(epoch))
+        decisions.append(stopper.step(loss, model))
+    assert decisions == [False, False, False, False, True]
+    assert stopper.best_epoch == 2
+    assert stopper.best_loss == 0.5
+
+
+def test_restore_loads_the_best_epoch_weights(tmp_path: Path) -> None:
+    model = nn.Linear(2, 2)
+    stopper = EarlyStopping(patience=3, checkpoint_path=tmp_path / "best.pt")
+    for epoch, loss in enumerate([1.0, 0.5, 0.6, 0.7, 0.8], start=1):
+        _fill(model, float(epoch))
+        stopper.step(loss, model)
+    stopper.restore(model)
+    for parameter in model.parameters():
+        assert torch.equal(parameter, torch.full_like(parameter, 2.0))
+
+
+def test_improvement_smaller_than_min_delta_does_not_count(tmp_path: Path) -> None:
+    model = nn.Linear(2, 2)
+    stopper = EarlyStopping(
+        patience=1, checkpoint_path=tmp_path / "best.pt", min_delta=0.1
+    )
+    assert stopper.step(1.0, model) is False
+    assert stopper.step(0.95, model) is True
+    assert stopper.best_epoch == 1
+
+
+def test_improvement_resets_the_counter(tmp_path: Path) -> None:
+    model = nn.Linear(2, 2)
+    stopper = EarlyStopping(patience=2, checkpoint_path=tmp_path / "best.pt")
+    decisions = [stopper.step(loss, model) for loss in [1.0, 1.1, 0.9, 1.0, 1.0]]
+    assert decisions == [False, False, False, False, True]
+    assert stopper.best_epoch == 3
+
+
+def test_an_explicit_epoch_number_is_reported_as_best(tmp_path: Path) -> None:
+    stopper = EarlyStopping(patience=2, checkpoint_path=tmp_path / "best.pt")
+    stopper.step(1.0, nn.Linear(2, 2), epoch=11)
+    stopper.step(1.5, nn.Linear(2, 2), epoch=12)
+    assert stopper.best_epoch == 11
+
+
+def test_checkpoint_directory_is_created(tmp_path: Path) -> None:
+    path = tmp_path / "nested" / "best.pt"
+    EarlyStopping(patience=1, checkpoint_path=path).step(1.0, nn.Linear(2, 2))
+    assert path.is_file()
+
+
+def test_restore_without_a_checkpoint_is_an_error(tmp_path: Path) -> None:
+    stopper = EarlyStopping(patience=1, checkpoint_path=tmp_path / "best.pt")
+    with pytest.raises(RuntimeError, match="no checkpoint"):
+        stopper.restore(nn.Linear(2, 2))
+
+
+def test_patience_must_be_positive(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="patience"):
+        EarlyStopping(patience=0, checkpoint_path=tmp_path / "best.pt")
+
+
+def _separable_loader(rows: int = 64, *, batch_size: int = 16) -> DataLoader:
+    generator = torch.Generator().manual_seed(0)
+    features = torch.randn(rows, 2, generator=generator)
+    targets = (features[:, 0] > 0).long()
+    return DataLoader(TensorDataset(features, targets), batch_size=batch_size)
+
+
+def _flat_val_loader(rows: int = 32) -> DataLoader:
+    # Zero inputs into a bias-free layer give zero logits whatever the weights,
+    # so validation loss is exactly ln 2 every epoch.
+    return DataLoader(
+        TensorDataset(torch.zeros(rows, 2), torch.randint(0, 2, (rows,))),
+        batch_size=8,
+    )
+
+
+def _fit_flat(
+    tmp_path: Path, *, epochs: int, es_patience: int, lr_patience: int
+) -> tuple[list[EpochRecord], list[EpochRecord]]:
+    torch.manual_seed(0)
+    model = nn.Linear(2, 2, bias=False)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    seen: list[EpochRecord] = []
+    history = fit(
+        model,
+        _separable_loader(),
+        _flat_val_loader(),
+        epochs=epochs,
+        optimizer=optimizer,
+        scheduler=ReduceLROnPlateau(optimizer, factor=0.5, patience=lr_patience),
+        early_stopping=EarlyStopping(
+            patience=es_patience, checkpoint_path=tmp_path / "best.pt"
+        ),
+        loss_fn=nn.CrossEntropyLoss(),
+        device=CPU,
+        clip_norm=10.0,
+        on_epoch=seen.append,
+    )
+    return history, seen
+
+
+def test_halts_early_when_validation_loss_is_flat(tmp_path: Path) -> None:
+    history, _ = _fit_flat(tmp_path, epochs=20, es_patience=3, lr_patience=0)
+    assert len(history) == 4
+    assert [record.epoch for record in history] == [1, 2, 3, 4]
+
+
+def test_runs_every_epoch_without_a_stop(tmp_path: Path) -> None:
+    history, _ = _fit_flat(tmp_path, epochs=3, es_patience=10, lr_patience=0)
+    assert len(history) == 3
+
+
+def test_learning_rate_drops_after_the_plateau(tmp_path: Path) -> None:
+    history, _ = _fit_flat(tmp_path, epochs=20, es_patience=3, lr_patience=0)
+    assert [record.lr for record in history] == pytest.approx([0.1, 0.1, 0.05, 0.025])
+
+
+def test_on_epoch_sees_every_record(tmp_path: Path) -> None:
+    history, seen = _fit_flat(tmp_path, epochs=20, es_patience=3, lr_patience=0)
+    assert seen == history
+
+
+def test_records_carry_losses_and_macro_f1(tmp_path: Path) -> None:
+    history, _ = _fit_flat(tmp_path, epochs=2, es_patience=5, lr_patience=5)
+    for record in history:
+        assert record.train_loss > 0
+        assert record.val_loss == pytest.approx(torch.log(torch.tensor(2.0)))
+        assert 0.0 <= record.val_macro_f1 <= 1.0
+
+
+def test_learns_a_separable_task_and_restores_the_best_epoch(tmp_path: Path) -> None:
+    torch.manual_seed(0)
+    model = nn.Linear(2, 2)
+    optimizer = torch.optim.Adam(model.parameters(), lr=0.05)
+    stopper = EarlyStopping(patience=2, checkpoint_path=tmp_path / "best.pt")
+    history = fit(
+        model,
+        _separable_loader(),
+        _separable_loader(),
+        epochs=15,
+        optimizer=optimizer,
+        scheduler=ReduceLROnPlateau(optimizer),
+        early_stopping=stopper,
+        loss_fn=nn.CrossEntropyLoss(),
+        device=CPU,
+        clip_norm=1.0,
+    )
+    best = min(history, key=lambda record: record.val_loss)
+    assert stopper.best_epoch == best.epoch
+    assert evaluate(model, _separable_loader(), CPU)["loss"] == pytest.approx(
+        best.val_loss, rel=1e-5
+    )
+    assert history[-1].val_macro_f1 > 0.9
+
+
+def test_gradient_norm_is_clipped(tmp_path: Path) -> None:
+    model = nn.Linear(2, 2)
+    before = [parameter.detach().clone() for parameter in model.parameters()]
+    huge = DataLoader(
+        TensorDataset(torch.full((4, 2), 1e6), torch.tensor([0, 1, 0, 1])),
+        batch_size=4,
+    )
+    optimizer = torch.optim.SGD(model.parameters(), lr=1.0)
+    fit(
+        model,
+        huge,
+        huge,
+        epochs=1,
+        optimizer=optimizer,
+        scheduler=ReduceLROnPlateau(optimizer),
+        early_stopping=EarlyStopping(patience=1, checkpoint_path=tmp_path / "best.pt"),
+        loss_fn=nn.CrossEntropyLoss(),
+        device=CPU,
+        clip_norm=0.01,
+    )
+    step = torch.cat(
+        [
+            (after.detach() - start).flatten()
+            for after, start in zip(model.parameters(), before, strict=True)
+        ]
+    )
+    # Plain SGD with lr 1 moves the weights by exactly the clipped gradient.
+    assert step.norm().item() <= 0.01 * (1 + 1e-4)
+    assert step.norm().item() > 0
+
+
+def test_epoch_numbers_continue_from_first_epoch(tmp_path: Path) -> None:
+    """A second training stage continues the epoch count instead of restarting."""
+    torch.manual_seed(0)
+    model = nn.Linear(2, 2, bias=False)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    stopper = EarlyStopping(patience=10, checkpoint_path=tmp_path / "best.pt")
+    history = fit(
+        model,
+        _separable_loader(),
+        _flat_val_loader(),
+        epochs=3,
+        optimizer=optimizer,
+        scheduler=ReduceLROnPlateau(optimizer),
+        early_stopping=stopper,
+        loss_fn=nn.CrossEntropyLoss(),
+        device=CPU,
+        clip_norm=1.0,
+        first_epoch=6,
+    )
+    assert [record.epoch for record in history] == [6, 7, 8]
+    # Flat validation loss: the first epoch of the stage stays the best.
+    assert stopper.best_epoch == 6
+
+
+def test_epochs_must_be_positive(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="epochs"):
+        _fit_flat(tmp_path, epochs=0, es_patience=1, lr_patience=0)
+
+
+class _TwoInputs(nn.Module):
+    """Returns logits from `(features, shift)`, as the text model takes a pair."""
+
+    def __init__(self) -> None:
+        """One linear layer."""
+        super().__init__()
+        self.linear = nn.Linear(2, 2)
+
+    def forward(self, features: Tensor, shift: Tensor) -> Tensor:
+        """Linear logits plus a per-row shift."""
+        return self.linear(features) + shift.unsqueeze(1)
+
+
+def _pair_loader() -> DataLoader:
+    features = torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 0.0], [0.0, 1.0]])
+    shift = torch.zeros(4)
+    targets = torch.tensor([0, 1, 0, 1])
+
+    def collate(
+        rows: list[tuple[Tensor, Tensor, Tensor]],
+    ) -> tuple[tuple[Tensor, Tensor], Tensor]:
+        features, shifts, labels = zip(*rows, strict=True)
+        return (torch.stack(features), torch.stack(shifts)), torch.stack(labels)
+
+    return DataLoader(
+        list(zip(features, shift, targets, strict=True)),
+        batch_size=3,
+        collate_fn=collate,
+    )
+
+
+def _identity_classifier() -> _TwoInputs:
+    model = _TwoInputs()
+    with torch.no_grad():
+        model.linear.weight.copy_(torch.eye(2) * 10)
+        model.linear.bias.zero_()
+    return model
+
+
+def test_tuple_inputs_are_unpacked_into_the_model() -> None:
+    metrics = evaluate(_identity_classifier(), _pair_loader(), CPU)
+    assert metrics["accuracy"] == 1.0
+    assert metrics["macro_f1"] == 1.0
+    assert set(metrics) == {"accuracy", "macro_f1", "loss"}
+
+
+def _uneven_loader(*, batch_size: int = 3) -> DataLoader:
+    """Five rows whose losses all differ, split into uneven batches."""
+    features = torch.tensor(
+        [[2.0, 0.0], [0.0, 1.0], [1.0, 0.5], [0.3, 2.0], [0.5, 0.1]]
+    )
+    targets = torch.tensor([0, 1, 1, 0, 1])
+    return DataLoader(TensorDataset(features, targets), batch_size=batch_size)
+
+
+def _weighted_ce() -> nn.CrossEntropyLoss:
+    return nn.CrossEntropyLoss(weight=torch.tensor([1.0, 5.0]))
+
+
+def _fixed_linear() -> nn.Linear:
+    model = nn.Linear(2, 2)
+    with torch.no_grad():
+        model.weight.copy_(torch.tensor([[1.0, -0.5], [-0.3, 0.8]]))
+        model.bias.copy_(torch.tensor([0.1, -0.2]))
+    return model
+
+
+def _batch_mean_of_means(model: nn.Module, loss_fn: nn.Module) -> float:
+    total, rows = 0.0, 0
+    with torch.no_grad():
+        for features, targets in _uneven_loader():
+            total += loss_fn(model(features), targets).item() * len(targets)
+            rows += len(targets)
+    return total / rows
+
+
+def test_weighted_loss_is_exact_over_all_rows_not_per_batch() -> None:
+    model = _fixed_linear()
+    loss_fn = _weighted_ce()
+    features, targets = next(iter(_uneven_loader(batch_size=5)))
+    with torch.no_grad():
+        exact = loss_fn(model(features), targets).item()
+    reported = evaluate(model, _uneven_loader(), CPU, loss_fn=loss_fn)["loss"]
+    assert reported == pytest.approx(exact)
+    assert reported != pytest.approx(_batch_mean_of_means(model, loss_fn))
+
+
+def test_train_loss_is_the_exact_weighted_mean(tmp_path: Path) -> None:
+    """A zero learning rate keeps the weights fixed for the whole epoch.
+
+    The training loss must then equal the exact loss over the training rows.
+    """
+    model = _fixed_linear()
+    loss_fn = _weighted_ce()
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.0)
+    history = fit(
+        model,
+        _uneven_loader(),
+        _uneven_loader(),
+        epochs=1,
+        optimizer=optimizer,
+        scheduler=ReduceLROnPlateau(optimizer),
+        early_stopping=EarlyStopping(patience=1, checkpoint_path=tmp_path / "b.pt"),
+        loss_fn=loss_fn,
+        device=CPU,
+        clip_norm=1.0,
+    )
+    exact = evaluate(model, _uneven_loader(), CPU, loss_fn=loss_fn)["loss"]
+    assert history[0].train_loss == pytest.approx(exact)
+    assert history[0].train_loss == pytest.approx(history[0].val_loss)
+    assert history[0].train_loss != pytest.approx(_batch_mean_of_means(model, loss_fn))
+
+
+def test_custom_loss_function_is_used() -> None:
+    class _Seven(nn.Module):
+        def forward(self, logits: Tensor, targets: Tensor) -> Tensor:
+            return logits.sum() * 0 + 7.0
+
+    metrics = evaluate(_identity_classifier(), _pair_loader(), CPU, loss_fn=_Seven())
+    assert metrics["loss"] == 7.0
+
+
+def test_evaluation_leaves_the_model_in_eval_mode_without_gradients() -> None:
+    model = _identity_classifier()
+    evaluate(model, _pair_loader(), CPU)
+    assert model.training is False
+    assert all(parameter.grad is None for parameter in model.parameters())
+
+
+def test_evaluate_with_predictions_runs_one_pass() -> None:
+    metrics, y_true, y_pred = evaluate_with_predictions(
+        _identity_classifier(), _pair_loader(), CPU
+    )
+    assert metrics == evaluate(_identity_classifier(), _pair_loader(), CPU)
+    assert y_true.tolist() == [0, 1, 0, 1]
+    assert y_pred.tolist() == [0, 1, 0, 1]
+
+
+def test_classification_scores_with_and_without_a_prefix() -> None:
+    assert classification_scores([0, 1, 1, 0], [0, 1, 0, 0]) == pytest.approx(
+        {"accuracy": 0.75, "macro_f1": (0.8 + 2 / 3) / 2}
+    )
+    assert set(classification_scores([0], [0], prefix="test")) == {
+        "test_accuracy",
+        "test_macro_f1",
+    }
+
+
+def test_predict_returns_targets_and_predictions_in_order() -> None:
+    y_true, y_pred = predict(_identity_classifier(), _pair_loader(), CPU)
+    assert y_true.tolist() == [0, 1, 0, 1]
+    assert y_pred.tolist() == [0, 1, 0, 1]
+
+
+def _is_png(path: Path) -> bool:
+    return path.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+def test_plot_learning_curves_writes_a_png(tmp_path: Path) -> None:
+    history = [
+        EpochRecord(epoch=1, train_loss=1.0, val_loss=0.9, val_macro_f1=0.3, lr=1e-3),
+        EpochRecord(epoch=2, train_loss=0.7, val_loss=0.8, val_macro_f1=0.4, lr=1e-3),
+        EpochRecord(epoch=3, train_loss=0.5, val_loss=0.85, val_macro_f1=0.4, lr=5e-4),
+    ]
+    path = tmp_path / "plots" / "curves.png"
+    plot_learning_curves(history, path)
+    assert _is_png(path)
+
+
+def test_plot_learning_curves_marks_a_given_best_epoch(tmp_path: Path) -> None:
+    history = [
+        EpochRecord(epoch=1, train_loss=1.0, val_loss=0.9, val_macro_f1=0.3, lr=1e-3),
+        EpochRecord(epoch=2, train_loss=0.7, val_loss=0.8, val_macro_f1=0.4, lr=1e-3),
+    ]
+    plot_learning_curves(history, tmp_path / "curves.png", best_epoch=1)
+    assert _is_png(tmp_path / "curves.png")
+    with pytest.raises(ValueError, match="best_epoch 5"):
+        plot_learning_curves(history, tmp_path / "other.png", best_epoch=5)
+
+
+def test_plot_learning_curves_rejects_an_empty_history(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="empty"):
+        plot_learning_curves([], tmp_path / "curves.png")
+
+
+def test_plot_confusion_matrix_writes_a_png(tmp_path: Path) -> None:
+    path = tmp_path / "confusion.png"
+    plot_confusion_matrix([0, 1, 1, 2], [0, 1, 2, 2], ["a", "b", "c"], path)
+    assert _is_png(path)
+
+
+def test_write_test_report_writes_plot_and_per_class_report(tmp_path: Path) -> None:
+    write_test_report(
+        [0, 1, 1, 2], [0, 1, 2, 2], ["a", "b", "c"], tmp_path, "model", track=False
+    )
+    assert _is_png(tmp_path / "model_confusion_matrix.png")
+    report = (tmp_path / "model_classification_report.txt").read_text(encoding="utf-8")
+    assert "macro avg" in report
+    assert all(name in report for name in ["a", "b", "c"])
+
+
+def test_mlflow_helpers_do_nothing_without_tracking() -> None:
+    with mlflow_run(False, "unused") as run_id:
+        assert run_id is None
+    assert mlflow_epoch_logger(False) is None

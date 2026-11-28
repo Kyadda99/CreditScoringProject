@@ -8,7 +8,9 @@ trained on; two separate files could be updated independently.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +22,8 @@ from config import PROJECT_ROOT, FeatureGroups
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_ARTIFACT_PATH: Path = PROJECT_ROOT / "models" / "pipeline.joblib"
+ARTIFACT_FILENAME = "pipeline.joblib"
+DEFAULT_ARTIFACT_PATH: Path = PROJECT_ROOT / "models" / ARTIFACT_FILENAME
 
 _PIPELINE_KEY = "pipeline"
 _GROUPS_KEY = "feature_groups"
@@ -49,6 +52,25 @@ class Bundle:
     metadata: dict[str, Any]
 
 
+def write_atomically(path: Path, write: Callable[[Path], None]) -> None:
+    """Call `write` on a temporary sibling of `path`, then move it into place.
+
+    A failed or interrupted write leaves the previous file untouched, so a
+    service reading `path` never sees half a model.
+
+    Args:
+        path: Final destination; parent directories are created.
+        write: Writes the whole file to the path it is given.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(path.name + ".part")
+    try:
+        write(partial)
+        partial.replace(path)
+    finally:
+        partial.unlink(missing_ok=True)
+
+
 def save_bundle(
     pipeline: Pipeline,
     groups: FeatureGroups,
@@ -62,22 +84,25 @@ def save_bundle(
         pipeline: Fitted pipeline.
         groups: Model feature groups, after feature engineering.
         input_groups: Input contract: raw columns the API accepts.
-        metadata: Any joblib-serialisable dictionary.
+        metadata: Any joblib-serialisable dictionary. `sklearn_version` and
+            `trained_at` are added unless already present.
         path: Destination path; parent directories are created.
 
     Returns:
         Path of the written file.
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    joblib.dump(
-        {
-            _PIPELINE_KEY: pipeline,
-            _GROUPS_KEY: groups.to_dict(),
-            _INPUT_GROUPS_KEY: input_groups.to_dict(),
-            _METADATA_KEY: metadata,
-        },
-        path,
-    )
+    metadata = {
+        "sklearn_version": sklearn.__version__,
+        "trained_at": datetime.now(UTC).isoformat(),
+        **metadata,
+    }
+    payload = {
+        _PIPELINE_KEY: pipeline,
+        _GROUPS_KEY: groups.to_dict(),
+        _INPUT_GROUPS_KEY: input_groups.to_dict(),
+        _METADATA_KEY: metadata,
+    }
+    write_atomically(path, lambda target: joblib.dump(payload, target))
     logger.info("Saved artifact: %s (%.1f MB)", path, path.stat().st_size / 1024**2)
     return path
 

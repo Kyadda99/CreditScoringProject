@@ -8,6 +8,7 @@ missing; with no arguments it means the Home Credit CSV.
 from __future__ import annotations
 
 import json
+import logging
 import os
 from collections.abc import Iterator
 from pathlib import Path
@@ -125,3 +126,48 @@ def cached_client(
     with TestClient(app_module.app) as test_client:
         yield test_client
     get_settings.cache_clear()
+
+
+@pytest.fixture
+def mlflow_backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
+    """Point MLflow at a throwaway database; restore the real one afterwards.
+
+    A SQLite backend puts an experiment's artifacts under `./mlruns` of the
+    working directory, which is the repository during a test run, so a test
+    must create its experiment with `mlflow_experiment` first. Afterwards the
+    fixture restores the tracking URI and forgets the active experiment, so a
+    later run cannot land in the real database. Callers still patch their
+    module's own `MLFLOW_TRACKING_URI` with the yielded URI.
+    """
+    import mlflow
+    import mlflow.tracking.fluent as fluent
+
+    previous = mlflow.get_tracking_uri()
+    uri = f"sqlite:///{(tmp_path / 'mlflow.db').as_posix()}"
+    mlflow.set_tracking_uri(uri)
+    yield uri
+    mlflow.set_tracking_uri(previous)
+    monkeypatch.delenv("MLFLOW_EXPERIMENT_ID", raising=False)
+    fluent._active_experiment_id = None
+
+
+def mlflow_experiment(name: str, artifact_dir: Path) -> str:
+    """Create experiment `name` with its artifacts in `artifact_dir`; return its id."""
+    import mlflow
+
+    return mlflow.create_experiment(name, artifact_location=artifact_dir.as_uri())
+
+
+@pytest.fixture
+def restore_root_logging() -> Iterator[logging.Logger]:
+    """Give a test the root logger and put its level and handlers back after."""
+    root = logging.getLogger()
+    level, handlers = root.level, list(root.handlers)
+    yield root
+    for handler in list(root.handlers):
+        if handler not in handlers:
+            root.removeHandler(handler)
+    for handler in handlers:
+        if handler not in root.handlers:
+            root.addHandler(handler)
+    root.setLevel(level)
