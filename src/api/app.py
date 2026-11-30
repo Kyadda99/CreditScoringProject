@@ -14,12 +14,12 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
 from api.cache import ScoreCache
 from api.config import get_settings
+from api.errors import validation_error_handler
 from api.events import emit_model_loaded, emit_prediction
 from api.middleware import RequestContextMiddleware
 from api.schemas import (
@@ -114,32 +114,7 @@ app = FastAPI(
 app.add_middleware(RequestContextMiddleware)
 
 
-@app.exception_handler(RequestValidationError)
-async def validation_error_handler(
-    request: Request, exc: RequestValidationError
-) -> JSONResponse:
-    """Return 422 without echoing the raw input back.
-
-    The default FastAPI handler puts the original value in an `input` field.
-    For `Infinity` the JSON encoder fails on it and the client gets a 500
-    instead of a 422.
-
-    Args:
-        request: Request that failed validation.
-        exc: Validation exception carrying the list of errors.
-
-    Returns:
-        A 422 response with the location, message and type of each error.
-    """
-    return JSONResponse(
-        status_code=422,
-        content={
-            "detail": [
-                {"loc": list(error["loc"]), "msg": error["msg"], "type": error["type"]}
-                for error in exc.errors()
-            ]
-        },
-    )
+app.add_exception_handler(RequestValidationError, validation_error_handler)
 
 
 @app.get("/health", response_model=HealthResponse)

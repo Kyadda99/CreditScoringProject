@@ -137,6 +137,19 @@ uv run cs-train-documents        # Prefect flow: ResNet18 transfer learning -> m
 `uv sync` installs PyTorch from the CUDA 13.0 index on Windows and from the
 CPU-only index on Linux, where Docker and CI run.
 
+Serving the two networks takes two processes that share a Redis job queue.
+`POST /documents` (multipart field `file`) and `POST /texts` (`{"text": ...}`)
+return 202 with a `Location: /jobs/{id}` header; poll that URL until the job
+is `done` or `failed`. The worker loads both bundles from `CS_NN_MODEL_DIR`
+(default `models/nn`).
+
+```bash
+docker run --rm -d -p 6379:6379 redis:7-alpine
+export CS_REDIS_URL=redis://localhost:6379/0
+uv run cs-nn-serve               # job API on http://localhost:8090
+uv run cs-nn-worker              # classifies queued jobs with models/nn/*.pt
+```
+
 **Train and serve**
 
 ```bash

@@ -10,8 +10,10 @@ import json
 from datetime import UTC, datetime
 
 
-def _emit(event: str, **fields: object) -> None:
+def emit_event(event: str, **fields: object) -> None:
     """Write one event as a single JSON line on stdout.
+
+    Public because the neural-network job service emits its events through it.
 
     Args:
         event: Event name.
@@ -42,7 +44,7 @@ def emit_request(
         status_code: Response status.
         duration_ms: Wall-clock handling time.
     """
-    _emit(
+    emit_event(
         "request",
         request_id=request_id,
         method=method,
@@ -68,7 +70,7 @@ def emit_prediction(
         threshold: Threshold applied.
         cache: HIT, MISS or BYPASS.
     """
-    _emit(
+    emit_event(
         "prediction",
         request_id=request_id,
         probability=probability,
@@ -89,7 +91,7 @@ def emit_model_loaded(
             an artifact that did not come from the registry.
         load_ms: Time spent loading the artifact.
     """
-    _emit(
+    emit_event(
         "model_loaded",
         model_path=model_path,
         registry_version=registry_version,

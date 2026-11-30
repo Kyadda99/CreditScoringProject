@@ -30,6 +30,9 @@ TEXT_MODEL_FILENAME: str = "text_lstm.pt"
 TEXT_MODEL_PATH: Path = NN_MODEL_DIR / TEXT_MODEL_FILENAME
 DOCUMENT_MODEL_FILENAME: str = "document_cnn.pt"
 DOCUMENT_MODEL_PATH: Path = NN_MODEL_DIR / DOCUMENT_MODEL_FILENAME
+# Widest page shape served. The short side is scaled to 256 px first, so a
+# 1 x 8000 strip would otherwise become a 256 x 2-million-pixel image.
+DOCUMENT_MAX_ASPECT_RATIO: float = 10.0
 # Pretrained weights are cached here, on the data drive.
 TORCH_CACHE_DIR: Path = DATA_DIR / "cache" / "torch"
 NN_REPORT_DIR: Path = NN_MODEL_DIR / "reports"

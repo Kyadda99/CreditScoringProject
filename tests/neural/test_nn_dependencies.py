@@ -98,3 +98,16 @@ def test_windows_and_linux_get_the_same_releases() -> None:
             versions[platform][name] = version
     assert set(versions["linux"]) == {"torch", "torchvision"}
     assert versions["linux"] == versions["win32"]
+
+
+@pytest.mark.skipif(shutil.which("uv") is None, reason="uv not on PATH")
+def test_multipart_is_in_the_nn_group_only() -> None:
+    """The job API parses uploads with it; the scoring image must not gain it."""
+    assert "python-multipart" in _names("nn")
+    project = {
+        re.split(r"[<>=!~\[; ]", d, maxsplit=1)[0].lower()
+        for d in PYPROJECT["project"]["dependencies"]
+    }
+    assert "python-multipart" not in project
+    scoring = _export("--no-default-groups")
+    assert [line for line in scoring if line.startswith("python-multipart")] == []
