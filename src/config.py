@@ -28,6 +28,10 @@ DOCUMENTS_DIR: Path = PROCESSED_DATA_DIR / "documents"
 NN_MODEL_DIR: Path = PROJECT_ROOT / "models" / "nn"
 TEXT_MODEL_FILENAME: str = "text_lstm.pt"
 TEXT_MODEL_PATH: Path = NN_MODEL_DIR / TEXT_MODEL_FILENAME
+DOCUMENT_MODEL_FILENAME: str = "document_cnn.pt"
+DOCUMENT_MODEL_PATH: Path = NN_MODEL_DIR / DOCUMENT_MODEL_FILENAME
+# Pretrained weights are cached here, on the data drive.
+TORCH_CACHE_DIR: Path = DATA_DIR / "cache" / "torch"
 NN_REPORT_DIR: Path = NN_MODEL_DIR / "reports"
 
 # --- Column contract -------------------------------------------------------

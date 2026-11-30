@@ -1,4 +1,4 @@
-"""Text training flow: tasks, MLflow record and the CLI."""
+"""Training flows: tasks, MLflow records and the CLIs."""
 
 from __future__ import annotations
 
@@ -12,9 +12,16 @@ from prefect.cache_policies import NO_CACHE
 from prefect.testing.utilities import prefect_test_harness
 
 from conftest import mlflow_experiment
+from neural.test_document_training import write_tiny_documents
 from neural.test_text_training import synthetic_descriptions
 from nn import flows
 from nn.artifact import load_nn_bundle
+from nn.document_training import (
+    DOCUMENT_EXPERIMENT_NAME,
+    FINETUNE_EPOCHS,
+    HEAD_EPOCHS,
+    NUM_WORKERS,
+)
 from nn.text_training import TEXT_EXPERIMENT_NAME
 
 
@@ -133,3 +140,125 @@ def test_flow_trains_both_models_and_records_them(
         assert "test_macro_f1" in run.data.metrics
     # Artifacts land in the test directory, not in the repository mlruns/.
     assert list(tmp_path.glob("artifacts/*/artifacts/text_lstm.pt"))
+
+
+def test_document_tasks_retry_counting_and_never_cache_training() -> None:
+    assert flows.count_documents_task.retries == 2
+    assert flows.document_cnn_task.cache_policy is NO_CACHE
+
+
+def test_document_parser_defaults_to_the_shipped_variant() -> None:
+    args = flows.build_documents_parser().parse_args([])
+    assert args.pretrained is True
+    assert args.augment is True
+    assert args.track is True
+    assert args.output is None
+    assert args.head_epochs == HEAD_EPOCHS
+    assert args.finetune_epochs == FINETUNE_EPOCHS
+    assert args.num_workers == NUM_WORKERS
+
+
+def test_document_parser_reads_ablation_flags() -> None:
+    args = flows.build_documents_parser().parse_args(
+        ["--no-augment", "--no-pretrained", "--num-workers", "2", "--no-track"]
+    )
+    assert args.augment is False
+    assert args.pretrained is False
+    assert args.num_workers == 2
+    assert args.track is False
+
+
+def test_flow_fails_clearly_without_data(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError, match="cs-nn-download-documents"):
+        flows.document_training_flow(data_dir=tmp_path, track=False)
+
+
+def test_an_empty_class_folder_fails_once_without_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = write_tiny_documents(tmp_path / "documents")
+    for page in (data / "val" / "memo").iterdir():
+        page.unlink()
+    calls: list[Path] = []
+    real_count = flows.count_documents
+
+    def counting(data_dir: Path) -> dict[str, dict[str, int]]:
+        calls.append(data_dir)
+        return real_count(data_dir)
+
+    monkeypatch.setattr(flows, "count_documents", counting)
+
+    with pytest.raises(FileNotFoundError, match="val/memo"):
+        flows.document_training_flow(data_dir=data, track=False)
+    assert calls == [data]
+
+
+@pytest.mark.parametrize("flag", ["--head-epochs", "--finetune-epochs"])
+def test_document_parser_rejects_non_positive_epochs(flag: str) -> None:
+    with pytest.raises(SystemExit):
+        flows.build_documents_parser().parse_args([flag, "0"])
+
+
+def test_documents_main_logs_info_and_passes_the_flags(
+    monkeypatch: pytest.MonkeyPatch, restore_root_logging: logging.Logger
+) -> None:
+    restore_root_logging.setLevel(logging.WARNING)
+    calls: list[dict] = []
+    monkeypatch.setattr(flows, "document_training_flow", lambda **kw: calls.append(kw))
+    monkeypatch.setattr("sys.argv", ["cs-train-documents", "--no-augment"])
+
+    flows.documents_main()
+
+    assert calls[0]["augment"] is False
+    assert calls[0]["pretrained"] is True
+    assert restore_root_logging.level == logging.INFO
+    assert any(
+        getattr(handler.formatter, "_fmt", None) == "%(levelname)s %(message)s"
+        for handler in restore_root_logging.handlers
+    )
+
+
+@pytest.fixture
+def document_tracking(
+    mlflow_backend: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> str:
+    monkeypatch.setattr(flows, "MLFLOW_TRACKING_URI", mlflow_backend)
+    mlflow_experiment(DOCUMENT_EXPERIMENT_NAME, tmp_path / "artifacts")
+    return mlflow_backend
+
+
+def test_document_flow_records_the_run(tmp_path: Path, document_tracking: str) -> None:
+    data = write_tiny_documents(tmp_path / "documents")
+    output = tmp_path / "nn" / "scratch.pt"
+
+    result = flows.document_training_flow(
+        data_dir=data,
+        output=output,
+        report_dir=tmp_path / "reports",
+        pretrained=False,
+        augment=True,
+        head_epochs=1,
+        finetune_epochs=1,
+        num_workers=0,
+        track=True,
+        device="cpu",
+    )
+
+    _, metadata = load_nn_bundle(output)
+    assert metadata["kind"] == "document"
+    assert metadata["run_id"] == result["run_id"]
+    client = MlflowClient(tracking_uri=document_tracking)
+    experiment = client.get_experiment_by_name(DOCUMENT_EXPERIMENT_NAME)
+    (run,) = client.search_runs([experiment.experiment_id])
+    assert run.info.run_name == "resnet18_scratch_aug"
+    assert run.info.run_id == result["run_id"]
+    assert "test_macro_f1" in run.data.metrics
+    for metric in ("val_loss", "epoch_seconds"):
+        steps = [p.step for p in client.get_metric_history(run.info.run_id, metric)]
+        assert steps == [1, 2]
+    artifacts = {item.path for item in client.list_artifacts(run.info.run_id)}
+    assert {
+        "scratch.pt",
+        "resnet18_scratch_aug_learning_curves.png",
+        "resnet18_scratch_aug_confusion_matrix.png",
+    } <= artifacts

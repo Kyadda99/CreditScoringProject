@@ -41,6 +41,7 @@ cs-synthetic-artifact = "synthetic_artifact:main"
 cs-nn-download-text = "nn.text_data:main"
 cs-nn-download-documents = "nn.documents_data:main"
 cs-train-text = "nn.flows:text_main"
+cs-train-documents = "nn.flows:documents_main"
 
 [dependency-groups]
 # Dev-only tooling. uv installs these by default with `uv sync`;

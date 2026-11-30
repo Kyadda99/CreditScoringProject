@@ -24,6 +24,7 @@ import numpy as np
 from PIL import Image
 
 from config import DOCUMENTS_DIR, RANDOM_STATE, RVL_CDIP_DIR
+from nn.image_model import PREPROCESS_SIZE, resize_short_side
 
 logger = logging.getLogger(__name__)
 
@@ -70,21 +71,8 @@ SOURCE_SPLITS: dict[str, str] = {"train": "train", "val": "validation", "test": 
 # loses 15 train pages and form loses one validation page.
 PER_CLASS: dict[str, int] = {"train": 385, "val": 99, "test": 100}
 
-# Short side after preprocessing. Training crops 224 from it, and 256 keeps
-# the PNG tree near 1 GB instead of the 1000 px originals.
-PREPROCESS_SIZE = 256
-
 # Seconds without data before a download gives up instead of hanging.
 DOWNLOAD_TIMEOUT = 60
-
-
-def _resize_short_side(image: Image.Image, size: int) -> Image.Image:
-    """Convert to grayscale and scale so the shorter side equals `size`."""
-    image = image.convert("L")
-    width, height = image.size
-    scale = size / min(width, height)
-    target = (round(width * scale), round(height * scale))
-    return image.resize(target, Image.Resampling.LANCZOS)
 
 
 def _split_files(source: Path, source_split: str) -> list[Path]:
@@ -214,7 +202,7 @@ def _write_split(plan: _SplitPlan, out_dir: Path, source_split: str) -> None:
             for i, cell in zip(local, images.to_pylist(), strict=True):
                 row = i + offset
                 with Image.open(io.BytesIO(cell["bytes"])) as image:
-                    resized = _resize_short_side(image, PREPROCESS_SIZE)
+                    resized = resize_short_side(image, PREPROCESS_SIZE)
                 label = DOCUMENT_CLASSES[plan.wanted[row]]
                 resized.save(out_dir / label / f"{source_split}_{row:06d}.png")
         offset += size

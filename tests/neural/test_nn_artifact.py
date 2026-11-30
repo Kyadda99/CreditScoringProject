@@ -151,6 +151,16 @@ def test_loading_a_file_that_is_not_a_bundle_fails(tmp_path: Path) -> None:
         load_nn_bundle(path)
 
 
-def test_loading_a_missing_file_names_the_training_command(tmp_path: Path) -> None:
-    with pytest.raises(FileNotFoundError, match="cs-train-text"):
-        load_nn_bundle(tmp_path / "missing.pt")
+@pytest.mark.parametrize(
+    ("name", "command"),
+    [
+        ("text_lstm.pt", "uv run cs-train-text$"),
+        ("document_cnn.pt", "uv run cs-train-documents$"),
+        ("missing.pt", "cs-train-text or .*cs-train-documents"),
+    ],
+)
+def test_loading_a_missing_file_names_the_training_command(
+    tmp_path: Path, name: str, command: str
+) -> None:
+    with pytest.raises(FileNotFoundError, match=command):
+        load_nn_bundle(tmp_path / name)

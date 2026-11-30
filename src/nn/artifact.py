@@ -18,10 +18,15 @@ import torch
 from torch import Tensor, nn
 
 from artifact import write_atomically
+from config import DOCUMENT_MODEL_FILENAME, TEXT_MODEL_FILENAME
 
 logger = logging.getLogger(__name__)
 
 _KEYS = frozenset({"state_dict", "metadata"})
+_TRAINING_COMMANDS = {
+    TEXT_MODEL_FILENAME: "uv run cs-train-text",
+    DOCUMENT_MODEL_FILENAME: "uv run cs-train-documents",
+}
 
 
 def save_nn_bundle(path: Path, model: nn.Module, metadata: dict[str, Any]) -> None:
@@ -70,9 +75,11 @@ def load_nn_bundle(path: Path) -> tuple[dict[str, Tensor], dict[str, Any]]:
         ValueError: When the file is not a bundle.
     """
     if not path.is_file():
+        command = _TRAINING_COMMANDS.get(
+            path.name, "uv run cs-train-text or uv run cs-train-documents"
+        )
         raise FileNotFoundError(
-            f"model bundle not found: {path}\n"
-            "Train it first, e.g. uv run cs-train-text"
+            f"model bundle not found: {path}\nTrain it first: {command}"
         )
     raw = torch.load(path, map_location="cpu", weights_only=True)
     if not isinstance(raw, dict) or set(raw) != _KEYS:

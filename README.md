@@ -130,6 +130,8 @@ keys.
 uv run cs-nn-download-text       # Lending Club descriptions -> data/raw/lending_club/
 uv run cs-nn-download-documents  # RVL-CDIP subset -> data/processed/documents/ as PNG
 uv run cs-train-text             # Prefect flow: TF-IDF baseline + LSTM -> models/nn/text_lstm.pt
+uv run cs-train-documents        # Prefect flow: ResNet18 transfer learning -> models/nn/document_cnn.pt
+                                 # (--no-augment / --no-pretrained train the ablation variants)
 ```
 
 `uv sync` installs PyTorch from the CUDA 13.0 index on Windows and from the
