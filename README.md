@@ -6,6 +6,11 @@ training and selection, an object-oriented training pipeline orchestrated with
 Prefect, a FastAPI service with a Redis cache, Docker and docker-compose, a
 local Kubernetes cluster, and CI/CD to Google Cloud Run.
 
+Two neural networks sit beside the scoring model: a CNN that classifies
+loan-application document images and an LSTM that predicts the loan purpose
+from the applicant's own description. They are served by a separate job
+service and never touch `/score`. See [Neural networks](#neural-networks).
+
 It is the final project of the Kodolamacz (Sages) "Inzynier AI" course. The
 aim, per the course brief, is to work through every stage, not to build the
 best possible model.
@@ -124,32 +129,6 @@ rules](https://www.kaggle.com/competitions/home-credit-default-risk/rules)
 accepted in a browser. Without the second, the API returns 403 even with valid
 keys.
 
-**Neural networks** (the document CNN and the description LSTM), data and training:
-
-```bash
-uv run cs-nn-download-text       # Lending Club descriptions -> data/raw/lending_club/
-uv run cs-nn-download-documents  # RVL-CDIP subset -> data/processed/documents/ as PNG
-uv run cs-train-text             # Prefect flow: TF-IDF baseline + LSTM -> models/nn/text_lstm.pt
-uv run cs-train-documents        # Prefect flow: ResNet18 transfer learning -> models/nn/document_cnn.pt
-                                 # (--no-augment / --no-pretrained train the ablation variants)
-```
-
-`uv sync` installs PyTorch from the CUDA 13.0 index on Windows and from the
-CPU-only index on Linux, where Docker and CI run.
-
-Serving the two networks takes two processes that share a Redis job queue.
-`POST /documents` (multipart field `file`) and `POST /texts` (`{"text": ...}`)
-return 202 with a `Location: /jobs/{id}` header; poll that URL until the job
-is `done` or `failed`. The worker loads both bundles from `CS_NN_MODEL_DIR`
-(default `models/nn`).
-
-```bash
-docker run --rm -d -p 6379:6379 redis:7-alpine
-export CS_REDIS_URL=redis://localhost:6379/0
-uv run cs-nn-serve               # job API on http://localhost:8090
-uv run cs-nn-worker              # classifies queued jobs with models/nn/*.pt
-```
-
 **Train and serve**
 
 ```bash
@@ -163,7 +142,8 @@ No dataset? `uv run cs-synthetic-artifact --output models/pipeline.joblib`
 fits the real pipeline on random rows, which is enough to start the service.
 It is not a real model.
 
-**docker-compose:** two profiles sharing a model volume. The `api` service
+**docker-compose:** two of its three profiles share a model volume (the
+`nn` profile is under [Neural networks](#neural-networks)). The `api` service
 needs a model in that volume and exits at startup without one.
 
 ```bash
@@ -176,11 +156,13 @@ docker compose --profile serve up --build
 # Without the dataset: a synthetic model on a bind mount (what CI runs)
 uv run cs-synthetic-artifact --output /tmp/cs-model/pipeline.joblib
 docker build --target serve -t credit-scoring/api:ci .
-CS_MODEL_DIR=/tmp/cs-model docker compose -f docker-compose.yml \n  -f docker-compose.ci.yml --profile serve up --no-build
+CS_MODEL_DIR=/tmp/cs-model docker compose -f docker-compose.yml \
+  -f docker-compose.ci.yml --profile serve up --no-build
 ```
 
 Behind a TLS-intercepting proxy, pass its CA bundle to the build:
-`CS_CA_BUNDLE=$HOME/.ssl/cacert.pem docker compose --profile serve build`.
+`CS_CA_BUNDLE=$HOME/.ssl/cacert.pem docker compose --profile serve build`
+(or `--profile nn build` for the job image).
 
 **Kubernetes on kind:** see [`deploy/k8s/`](deploy/k8s/) and
 [`deploy/kind/`](deploy/kind/). Needs `kind` and `kubectl` installed, and a
@@ -193,6 +175,125 @@ deploy/k8s/deploy.sh dev            # build, side-load, sync the model, apply, r
 deploy/k8s/smoke.sh http://credit-dev.localtest.me credit-dev.localtest.me
 deploy/k8s/operations-demo.sh dev   # rolling update, rollback, scaling, slow start
 ```
+
+## Neural networks
+
+Two classifiers built with PyTorch, each trained, regularised and evaluated on
+its own data type, logged to MLflow and run as a Prefect flow.
+
+- **Document CNN.** A ResNet18 pretrained on ImageNet, given a new 16-class
+  head and fine-tuned on scanned pages from RVL-CDIP (letter, form, invoice,
+  budget, handwritten and 11 more). Training freezes the backbone for 3
+  epochs, then unfreezes it at a lower learning rate. Pages are augmented with
+  small rotations, crops and brightness/contrast jitter, never flipped.
+- **Description LSTM.** A bidirectional LSTM over word embeddings predicts
+  the loan purpose (12 classes) from the free text borrowers wrote on Lending
+  Club applications. A TF-IDF + logistic regression baseline is trained on the
+  same split with the same tokenizer and class weights.
+
+Both use Adam with weight decay, `ReduceLROnPlateau`, gradient clipping and
+early stopping that restores the best validation epoch.
+
+### Results
+
+Held-out test splits: 1,600 pages (100 per class) and 17,146 descriptions.
+Macro-F1 is the main metric because the purposes are imbalanced.
+
+| Model | Accuracy | Macro-F1 |
+|---|---:|---:|
+| **ResNet18, pretrained + augmentation (served)** | **0.7275** | **0.7273** |
+| ResNet18, pretrained, no augmentation | 0.7025 | 0.7057 |
+| ResNet18, from scratch + augmentation | 0.6663 | 0.6626 |
+| **TF-IDF + logistic regression (baseline)** | **0.5873** | **0.5444** |
+| BiLSTM, class-weighted (served) | 0.5601 | 0.5081 |
+
+- **Transfer learning mattered most.** With the same data, seed and 15-epoch
+  budget, ImageNet weights beat training from scratch by 6.5 points of
+  macro-F1.
+- **Augmentation delayed overfitting.** Without it the network memorised the
+  6,160 training pages within a few epochs. With it, validation loss bottomed
+  two epochs later and 10% lower.
+- **The baseline beats the LSTM.** Borrowers usually name the purpose
+  ("wedding", "car") and the texts are short, so a bag of words already holds
+  the signal. The LSTM was not tuned to change that.
+- The most frequent CNN confusions are between pages with similar layouts:
+  budget and invoice, scientific report and presentation, form and invoice,
+  letter and memo. At 224 x 224 pixels the text is not
+  legible, so the network classifies layout.
+
+### Data and training
+
+```bash
+uv run cs-nn-download-text       # Lending Club descriptions -> data/raw/lending_club/
+uv run cs-nn-download-documents  # RVL-CDIP subset -> data/processed/documents/ as PNG
+uv run cs-train-text             # Prefect flow: TF-IDF baseline + LSTM -> models/nn/text_lstm.pt
+uv run cs-train-documents        # Prefect flow: ResNet18 transfer learning -> models/nn/document_cnn.pt
+                                 # (--no-augment / --no-pretrained train the comparison variants)
+```
+
+`uv sync` installs PyTorch from the CUDA 13.0 index on Windows and from the
+CPU-only index on Linux, where Docker and CI run. The text download needs the
+same Kaggle credentials as `cs-download`. Training writes per-epoch metrics,
+learning curves and confusion matrices to MLflow (experiments `nn-text` and
+`nn-documents`) and to `models/nn/reports/`.
+
+### Run the job service
+
+Classifying a page takes longer than scoring a row, so the networks are served
+through a queue. `POST /texts` (`{"text": ...}`, up to 5000 characters) and
+`POST /documents` (multipart field `file`, PNG, JPEG or TIFF up to 5 MB)
+answer `202` with a `Location: /jobs/{id}` header. A worker process takes the
+job from Redis and classifies it; poll the job until it is `done` or `failed`.
+The API never loads PyTorch. The worker loads both bundles from
+`CS_NN_MODEL_DIR` (default `models/nn`) and refuses to start without them.
+
+With docker-compose (profile `nn`: Redis, the API on port 8090, workers that
+read `./models/nn` read-only):
+
+```bash
+docker compose --profile nn up -d --build --scale nn-worker=2
+```
+
+Without Docker for the API and worker:
+
+```bash
+docker run --rm -d -p 6379:6379 redis:7-alpine
+export CS_REDIS_URL=redis://localhost:6379/0
+uv run cs-nn-serve               # job API on http://localhost:8090 (keeps running)
+```
+
+In a second terminal, with the same `CS_REDIS_URL`:
+
+```bash
+export CS_REDIS_URL=redis://localhost:6379/0
+uv run cs-nn-worker              # classifies queued jobs with models/nn/*.pt
+```
+
+A text job:
+
+```bash
+curl -i -X POST http://localhost:8090/texts \
+  -H 'Content-Type: application/json' \
+  -d '{"text": "I would like to consolidate my credit card debt into one loan with a lower interest rate."}'
+# HTTP/1.1 202 Accepted
+# location: /jobs/0c3feed642b249778935e4655c341d8a
+# {"job_id":"0c3feed642b249778935e4655c341d8a","status":"queued"}
+
+curl http://localhost:8090/jobs/0c3feed642b249778935e4655c341d8a
+# {"job_id":"0c3feed6...","kind":"text","status":"done",
+#  "result":{"label":"credit_card","confidence":0.5638,
+#            "probabilities":{"credit_card":0.5638,"debt_consolidation":0.3951,...}},"error":null}
+```
+
+A page: `curl -i -X POST http://localhost:8090/documents -F "file=@page.png;type=image/png"`.
+Wrong content types and unreadable images get `415`, empty files `422`,
+oversized ones `413`; none of them reach the queue. `GET /health` reports
+whether Redis answers.
+
+On kind, `deploy/k8s/deploy.sh dev` also builds the job image, copies
+`models/nn/*.pt` to the node and rolls out `nn-api` and `nn-worker`, reachable
+at `http://nn-dev.localtest.me`. Without the bundles it scales the worker to 0
+and still deploys `/score`.
 
 ## Tests
 
@@ -207,6 +308,10 @@ uv run pytest
   clone passes with no data and no model.
 - Integration tests against a running stack:
   `CS_INTEGRATION_BASE_URL=http://localhost:8080 uv run pytest tests/integration`.
+  The job service has its own variable:
+  `CS_NN_INTEGRATION_BASE_URL=http://localhost:8090 uv run pytest tests/integration/test_nn_stack.py`.
+- Neural-network tests run on the CPU with tiny generated images and texts and
+  random weights. None of them downloads data or pretrained weights.
 - Load test:
   `uv run --group load locust -f tests/load/locustfile.py --host http://credit-dev.localtest.me`.
   `CS_LOAD_REPEAT_RATE` sets the share of repeated payloads, which is the
@@ -219,9 +324,11 @@ uv run pytest
 | [`notebooks/01-eda.ipynb`](notebooks/01-eda.ipynb) | EDA: distributions, missing data by cause, outliers, feature decisions |
 | [`src/`](src/) | Data loading, features, strategies, trainer, Prefect flow, gate, registry |
 | [`src/api/`](src/api/) | FastAPI app, schemas, middleware, events, cache |
+| [`src/nn/`](src/nn/) | Neural networks: datasets, tokenizer, CNN and LSTM, shared training loop, inference |
+| [`src/nn_service/`](src/nn_service/) | Job service: Redis queue, worker, job API |
 | [`tests/`](tests/) | pytest suite, [`tests/integration/`](tests/integration/), [`tests/load/`](tests/load/) |
-| [`Dockerfile`](Dockerfile) | Multi-stage build: `serve` and `trainer` targets |
-| [`docker-compose.yml`](docker-compose.yml) | `serve` and `train` profiles |
+| [`Dockerfile`](Dockerfile) | Multi-stage build: `serve`, `trainer` and `nn-serve` targets |
+| [`docker-compose.yml`](docker-compose.yml) | `serve`, `train` and `nn` profiles |
 | [`deploy/k8s/`](deploy/k8s/) | Kustomize base plus `dev` / `prod` overlays, operations scripts |
 | [`deploy/cloudrun/deploy.sh`](deploy/cloudrun/deploy.sh) | Cloud Run deploy: tagged revision with no traffic |
 | [`deploy/model-version`](deploy/model-version) | Registry version that serves in production |
@@ -234,11 +341,21 @@ uv run pytest
   the bundle; a person uploads it and bumps `deploy/model-version`.
 - **No Redis on Cloud Run** (cost and networking). The cache is shown in
   compose and on kind.
-- **855 MB image** (219 MB compressed). Every cold start pays for it. It was
+- **The scoring image is 855 MB** (219 MB compressed). Every cold start pays for it. It was
   measured, not slimmed.
 - The Kubernetes `prod` overlay is declared and smoke-tested, not load-tested.
   Load numbers come from a single laptop.
 - Running CD by hand (`workflow_dispatch`) skips the green-CI check. The
   tip-of-`main` guard and the smoke gate still apply.
-- The neural-network component (a CNN on document images and an RNN on
-  application text) is still to come.
+- **Both neural-network tasks are learning exercises.** A real application
+  form already records the loan purpose and the document type, so a bank
+  would not predict them.
+- The CNN trains on 6,160 pages out of RVL-CDIP's 400,000, with a 15-epoch
+  budget and no hyperparameter search. The from-scratch comparison had not
+  converged when its budget ran out.
+- The job image is 2.07 GB, most of it CPU-only PyTorch. It also carries the
+  scoring libraries (about 350 MB), which it never imports.
+- CI builds the job image but does not run it: the trained bundles are not in
+  git. The end-to-end runs through compose and kind are local.
+- A job whose worker is killed mid-inference stays `running` until it expires
+  (one hour), and the queue has no length cap.
