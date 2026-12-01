@@ -1,0 +1,89 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nn-worker
+  labels:
+    app.kubernetes.io/name: nn-worker
+spec:
+  # Every replica pops from the same Redis list, so adding one adds throughput.
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nn-worker
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: nn-worker
+    spec:
+      # SIGTERM lets the job in progress finish; one takes well under a second.
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+      containers:
+        - name: nn-worker
+          image: credit-scoring/nn
+          imagePullPolicy: IfNotPresent
+          command: ["cs-nn-worker"]
+          envFrom:
+            - configMapRef:
+                name: nn-config
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: api-secrets
+                  key: REDIS_PASSWORD
+            - name: CS_REDIS_URL
+              value: "redis://:$(REDIS_PASSWORD)@redis:6379/0"
+            # torch starts one thread per node core unless told otherwise;
+            # more threads than the CPU limit only adds throttling.
+            - name: OMP_NUM_THREADS
+              value: "1"
+            - name: CS_READY_FILE
+              value: /tmp/ready
+          # Measured peak 606 MiB with both networks loaded and a
+          # 24-megapixel page.
+          resources:
+            requests:
+              cpu: 100m
+              memory: 512Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          # The worker writes the file once both networks are loaded and Redis
+          # answers, so a pod that crashes at startup never becomes Ready and
+          # a rollout stops before it replaces a working worker. It has no
+          # liveness probe: a worker stuck inside one job is not detected.
+          readinessProbe:
+            exec:
+              command: ["test", "-f", "/tmp/ready"]
+            periodSeconds: 5
+            timeoutSeconds: 2
+          volumeMounts:
+            - name: nn-models
+              mountPath: /models/nn
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        # Filled by deploy/kind/sync-artifact.sh, like the scoring model.
+        - name: nn-models
+          hostPath:
+            path: /opt/credit-scoring/models/nn
+            type: Directory
+        # Importing torchvision makes torch resolve a cache directory under
+        # the temp dir; without a writable one the worker exits at startup.
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi

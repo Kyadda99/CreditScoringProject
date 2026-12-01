@@ -18,6 +18,8 @@ class NNServiceSettings(BaseSettings):
             worker at startup.
         job_ttl_seconds: How long a job and its result stay readable.
         max_upload_bytes: Largest accepted document upload.
+        ready_file: Touched by the worker once it can take jobs and removed
+            when it stops; a readiness probe checks it. Unset, none is written.
     """
 
     model_config = SettingsConfigDict(
@@ -30,6 +32,7 @@ class NNServiceSettings(BaseSettings):
     nn_model_dir: Path = Path("models/nn")
     job_ttl_seconds: int = Field(default=3600, gt=0)
     max_upload_bytes: int = Field(default=5_000_000, gt=0)
+    ready_file: Path | None = None
 
 
 @lru_cache

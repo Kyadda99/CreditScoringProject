@@ -56,7 +56,7 @@ services:
 
   redis:
     image: redis:7-alpine
-    profiles: [serve]
+    profiles: [serve, nn]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -68,6 +68,74 @@ services:
         limits:
           cpus: "0.5"
           memory: 256m
+
+  # Job API for the neural networks. It validates and queues uploads; it never
+  # loads torch, so it stays small.
+  nn-api:
+    build: &nn-build
+      context: .
+      target: nn-serve
+      args: *build-args
+      secrets: *build-secrets
+    image: credit-scoring/nn:local
+    profiles: [nn]
+    ports:
+      - "8090:8090"
+    environment:
+      CS_REDIS_URL: redis://redis:6379/0
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://localhost:8090/health')
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+    # Measured peak 172 MiB with a 24-megapixel upload.
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 384m
+
+  # Scales with `--scale nn-worker=N`: every replica pops from the same queue.
+  nn-worker:
+    build: *nn-build
+    image: credit-scoring/nn:local
+    profiles: [nn]
+    command: ["cs-nn-worker"]
+    environment:
+      CS_REDIS_URL: redis://redis:6379/0
+      CS_NN_MODEL_DIR: /models/nn
+      # torch starts one thread per host core unless told otherwise; more
+      # threads than the CPU limit only adds throttling.
+      OMP_NUM_THREADS: "1"
+      CS_READY_FILE: /tmp/ready
+    volumes:
+      - ./models/nn:/models/nn:ro
+    # The file appears once both networks are loaded and Redis answers.
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    # Measured peak 606 MiB with both networks loaded and a 24-megapixel page.
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1g
 
   mlflow:
     build:

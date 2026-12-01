@@ -152,7 +152,7 @@ async def test_run_forever_survives_a_redis_outage(
 def clean_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]:
     # Away from the repository's .env, which may one day set CS_REDIS_URL.
     monkeypatch.chdir(tmp_path)
-    for name in ("CS_REDIS_URL", "CS_NN_MODEL_DIR"):
+    for name in ("CS_REDIS_URL", "CS_NN_MODEL_DIR", "CS_READY_FILE"):
         monkeypatch.delenv(name, raising=False)
     get_settings.cache_clear()
     yield
@@ -222,3 +222,56 @@ async def test_stop_ends_run_forever_after_the_current_job(
     worker.stop()
     await asyncio.wait_for(task, timeout=2)
     assert (await queue.get(job.id)).status == "done"
+
+
+class _DownQueue:
+    """A queue whose Redis does not answer."""
+
+    async def ping(self) -> None:
+        raise redis.ConnectionError("down")
+
+    async def aclose(self) -> None:
+        return None
+
+
+async def test_ready_file_exists_only_while_the_worker_serves(
+    queue: JobQueue, stubs: dict[str, _StubClassifier], tmp_path: Path
+) -> None:
+    ready = tmp_path / "ready"
+    worker = Worker(queue, stubs)
+    task = asyncio.create_task(worker_module._serve(queue, worker, ready))
+    for _ in range(100):
+        if ready.exists():
+            break
+        await asyncio.sleep(0.02)
+    assert ready.exists()
+    worker.stop()
+    await asyncio.wait_for(task, timeout=3)
+    assert not ready.exists()
+
+
+async def test_no_ready_file_when_redis_does_not_answer(
+    stubs: dict[str, _StubClassifier], tmp_path: Path
+) -> None:
+    ready = tmp_path / "ready"
+    down = _DownQueue()
+    with pytest.raises(redis.ConnectionError):
+        await worker_module._serve(down, Worker(down, stubs), ready)  # type: ignore[arg-type]
+    assert not ready.exists()
+
+
+def test_main_removes_a_stale_ready_file_before_loading(
+    clean_settings: None,
+    restore_root_logging: logging.Logger,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A container restart in the same pod keeps /tmp, and with it the old file."""
+    ready = tmp_path / "ready"
+    ready.touch()
+    monkeypatch.setenv("CS_REDIS_URL", "redis://localhost:6379/0")
+    monkeypatch.setenv("CS_NN_MODEL_DIR", str(tmp_path / "missing"))
+    monkeypatch.setenv("CS_READY_FILE", str(ready))
+    with pytest.raises(FileNotFoundError):
+        worker_module.main()
+    assert not ready.exists()

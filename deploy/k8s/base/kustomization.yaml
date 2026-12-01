@@ -12,6 +12,10 @@ resources:
   - api-ingress.yaml
   - redis-deployment.yaml
   - redis-service.yaml
+  - nn-api-deployment.yaml
+  - nn-api-service.yaml
+  - nn-api-ingress.yaml
+  - nn-worker-deployment.yaml
 
 configMapGenerator:
   - name: api-config
@@ -19,3 +23,7 @@ configMapGenerator:
       # The artifact arrives on a mounted volume, not in the image.
       - CS_MODEL_PATH=/models/pipeline.joblib
       - CS_CACHE_TTL_SECONDS=300
+  - name: nn-config
+    literals:
+      - CS_NN_MODEL_DIR=/models/nn
+      - CS_JOB_TTL_SECONDS=3600

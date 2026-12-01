@@ -13,6 +13,8 @@ resources:
 images:
   - name: credit-scoring/api
     newTag: prod
+  - name: credit-scoring/nn
+    newTag: prod
 
 secretGenerator:
   # Its own credential, not dev's. See dev/kustomization.yaml.
@@ -22,3 +24,4 @@ secretGenerator:
 
 patches:
   - path: ingress-host.yaml
+  - path: nn-ingress-host.yaml

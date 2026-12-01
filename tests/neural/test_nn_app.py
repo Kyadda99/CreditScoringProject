@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import subprocess
 import sys
+import threading
+import time
 import uuid
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
@@ -13,6 +16,7 @@ import pytest
 from fastapi import FastAPI
 
 from nn.inference import Prediction
+from nn_service import app as app_module
 from nn_service.app import create_app, lifespan
 from nn_service.config import NNServiceSettings, get_settings
 from nn_service.jobs import JOB_KEY, QUEUE_KEY, JobQueue
@@ -471,3 +475,29 @@ def test_main_configures_logging(
     monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: None)
     app_module.main()
     assert restore_root_logging.level == logging.INFO
+
+
+async def test_image_decodes_are_bounded_across_concurrent_uploads(
+    client: httpx.AsyncClient,
+    image_bytes: Callable[..., bytes],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each decode can take about 100 MB; the pod's memory limit assumes a few."""
+    lock = threading.Lock()
+    state = {"now": 0, "peak": 0}
+
+    def slow_check(data: bytes) -> None:
+        with lock:
+            state["now"] += 1
+            state["peak"] = max(state["peak"], state["now"])
+        time.sleep(0.2)
+        with lock:
+            state["now"] -= 1
+
+    monkeypatch.setattr(app_module, "_check_image", slow_check)
+    data = image_bytes()
+    responses = await asyncio.gather(
+        *(client.post("/documents", **_upload(data)) for _ in range(6))
+    )
+    assert [r.status_code for r in responses] == [202] * 6
+    assert state["peak"] == app_module.MAX_CONCURRENT_DECODES

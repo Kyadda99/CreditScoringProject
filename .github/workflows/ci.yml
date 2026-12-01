@@ -69,6 +69,17 @@ jobs:
           cache-from: type=gha,scope=serve
           cache-to: type=gha,scope=serve,mode=max
 
+      # Proves the job-service image builds on Linux.
+      # Nothing deploys it in CI: the network bundles are not in the repository.
+      - name: Build the job-service image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: nn-serve
+          tags: credit-scoring/nn:ci
+          cache-from: type=gha,scope=nn-serve
+          cache-to: type=gha,scope=nn-serve,mode=max
+
   integration:
     needs: [lint-and-test, build]
     runs-on: ubuntu-latest
@@ -199,6 +210,11 @@ jobs:
             sleep 10
           done
           exit 1
+
+      # The overlay includes the job service, but its image is not side-loaded
+      # here and its bundles are not in the repository.
+      - name: Park the job service
+        run: kubectl -n credit-dev scale deployment/nn-api deployment/nn-worker --replicas=0
 
       - name: Wait for the rollout
         run: |

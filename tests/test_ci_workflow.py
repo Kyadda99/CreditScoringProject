@@ -101,3 +101,45 @@ def test_stack_jobs_do_not_install_torch(job: str) -> None:
 def test_unit_test_job_installs_torch() -> None:
     env = _load(WORKFLOW)["jobs"]["lint-and-test"]["env"]
     assert "UV_NO_GROUP" not in env
+
+
+def _build_steps(job: dict[str, Any], target: str) -> list[dict[str, Any]]:
+    return [
+        s
+        for s in job["steps"]
+        if "docker/build-push-action" in s.get("uses", "")
+        and s["with"].get("target") == target
+    ]
+
+
+def test_build_job_builds_the_nn_image_into_its_own_cache() -> None:
+    """Its own scope, so the torch layers never overwrite the scoring image's."""
+    build = _load(WORKFLOW)["jobs"]["build"]
+    (step,) = _build_steps(build, "nn-serve")
+    options = step["with"]
+    assert options["cache-from"] == "type=gha,scope=nn-serve"
+    assert options["cache-to"] == "type=gha,scope=nn-serve,mode=max"
+    assert not options.get("push", False)
+    assert not options.get("load", False)
+
+
+def test_build_job_still_builds_the_scoring_image_first() -> None:
+    build = _load(WORKFLOW)["jobs"]["build"]
+    targets = [
+        s["with"]["target"]
+        for s in build["steps"]
+        if "docker/build-push-action" in s.get("uses", "")
+    ]
+    assert targets == ["serve", "nn-serve"]
+
+
+def test_kind_job_parks_the_nn_workloads_it_has_no_bundles_for(
+    kind_job: dict[str, Any],
+) -> None:
+    names = [s.get("name") for s in kind_job["steps"]]
+    park = _step(kind_job, "Park the job service")
+    assert names.index("Apply the dev overlay") < names.index("Park the job service")
+    assert names.index("Park the job service") < names.index("Wait for the rollout")
+    assert "--replicas=0" in park["run"]
+    assert "deployment/nn-api" in park["run"]
+    assert "deployment/nn-worker" in park["run"]

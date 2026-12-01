@@ -7,7 +7,13 @@ from pydantic import ValidationError
 
 from nn_service.config import NNServiceSettings
 
-_VARS = ("CS_REDIS_URL", "CS_NN_MODEL_DIR", "CS_JOB_TTL_SECONDS", "CS_MAX_UPLOAD_BYTES")
+_VARS = (
+    "CS_REDIS_URL",
+    "CS_NN_MODEL_DIR",
+    "CS_JOB_TTL_SECONDS",
+    "CS_MAX_UPLOAD_BYTES",
+    "CS_READY_FILE",
+)
 
 
 @pytest.fixture(autouse=True)
@@ -22,6 +28,7 @@ def test_defaults() -> None:
     assert settings.nn_model_dir == Path("models/nn")
     assert settings.job_ttl_seconds == 3600
     assert settings.max_upload_bytes == 5_000_000
+    assert settings.ready_file is None
 
 
 def test_reads_prefixed_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -29,7 +36,9 @@ def test_reads_prefixed_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CS_NN_MODEL_DIR", "/models/nn")
     monkeypatch.setenv("CS_JOB_TTL_SECONDS", "60")
     monkeypatch.setenv("CS_MAX_UPLOAD_BYTES", "1000")
+    monkeypatch.setenv("CS_READY_FILE", "/tmp/ready")
     settings = NNServiceSettings(_env_file=None)
+    assert settings.ready_file == Path("/tmp/ready")
     assert settings.redis_url == "redis://localhost:6379/0"
     assert settings.nn_model_dir == Path("/models/nn")
     assert settings.job_ttl_seconds == 60

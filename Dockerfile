@@ -125,3 +125,56 @@ WORKDIR /app
 RUN useradd --create-home --uid 1000 app
 
 CMD ["cs-train"]
+
+# Job API and worker for the neural networks: [project] dependencies plus the
+# nn group. On Linux the torch sources resolve to the CPU index.
+FROM python:3.12-slim AS nn-builder
+
+COPY --from=ghcr.io/astral-sh/uv:0.9.7 /uv /bin/uv
+
+# Same TLS story as the serving builder; see the comment on that stage.
+ARG UV_INSECURE_HOST=""
+
+ENV UV_PROJECT_ENVIRONMENT=/opt/venv \
+    UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    UV_INSECURE_HOST=${UV_INSECURE_HOST}
+
+WORKDIR /build
+
+RUN --mount=type=cache,target=/root/.cache/uv \
+    --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
+    --mount=type=bind,source=uv.lock,target=uv.lock \
+    --mount=type=secret,id=ca-bundle,target=/run/secrets/ca-bundle.pem \
+    if [ -s /run/secrets/ca-bundle.pem ]; then \
+        export SSL_CERT_FILE=/run/secrets/ca-bundle.pem; \
+    fi; \
+    uv sync --locked --no-default-groups --group nn --no-install-project
+
+COPY pyproject.toml uv.lock README.md ./
+COPY src/ ./src/
+
+RUN --mount=type=cache,target=/root/.cache/uv \
+    --mount=type=secret,id=ca-bundle,target=/run/secrets/ca-bundle.pem \
+    if [ -s /run/secrets/ca-bundle.pem ]; then \
+        export SSL_CERT_FILE=/run/secrets/ca-bundle.pem; \
+    fi; \
+    uv sync --locked --no-default-groups --group nn --no-editable
+
+# One image, two processes: the default command is the API; the worker runs
+# the same image with `cs-nn-worker`.
+FROM python:3.12-slim AS nn-serve
+
+COPY --from=nn-builder /opt/venv /opt/venv
+
+ENV PATH="/opt/venv/bin:$PATH" \
+    PYTHONUNBUFFERED=1 \
+    PORT=8090 \
+    CS_NN_MODEL_DIR=/models/nn
+
+WORKDIR /app
+
+RUN useradd --create-home --uid 1000 app && chown -R app:app /app
+USER app
+
+CMD ["cs-nn-serve"]

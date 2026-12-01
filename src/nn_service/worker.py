@@ -12,6 +12,7 @@ import logging
 import signal
 import time
 from collections.abc import Mapping
+from pathlib import Path
 
 import redis.asyncio as redis
 
@@ -139,14 +140,20 @@ def _install_stop_handlers(worker: Worker) -> None:
             signal.signal(sig, lambda *_: loop.call_soon_threadsafe(worker.stop))
 
 
-async def _serve(queue: JobQueue, worker: Worker) -> None:
+async def _serve(
+    queue: JobQueue, worker: Worker, ready_file: Path | None = None
+) -> None:
     _install_stop_handlers(worker)
     try:
         await queue.ping()
+        if ready_file is not None:
+            ready_file.touch()
         logger.info("Worker ready; waiting for jobs.")
         await worker.run_forever()
         logger.info("Worker stopped.")
     finally:
+        if ready_file is not None:
+            ready_file.unlink(missing_ok=True)
         await queue.aclose()
 
 
@@ -165,6 +172,8 @@ def main() -> None:
     settings = get_settings()
     if not settings.redis_url:
         raise SystemExit("CS_REDIS_URL is not set; the worker needs the job queue.")
+    if settings.ready_file is not None:
+        settings.ready_file.unlink(missing_ok=True)
 
     classifiers: dict[str, Classifier] = {}
     for cls, filename in ARTIFACTS:
@@ -178,6 +187,6 @@ def main() -> None:
     client = connect(settings.redis_url, socket_timeout=REDIS_SOCKET_TIMEOUT_SECONDS)
     queue = JobQueue(client, settings.job_ttl_seconds)
     try:
-        asyncio.run(_serve(queue, Worker(queue, classifiers)))
+        asyncio.run(_serve(queue, Worker(queue, classifiers), settings.ready_file))
     except KeyboardInterrupt:
         logger.info("Worker stopped.")

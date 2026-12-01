@@ -1,0 +1,21 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: nn-api
+  annotations:
+    # Above CS_MAX_UPLOAD_BYTES (5 MB), so the API's own 413 is what answers.
+    nginx.ingress.kubernetes.io/proxy-body-size: 6m
+spec:
+  ingressClassName: nginx
+  rules:
+    # Deliberately unroutable: every overlay patches it.
+    - host: nn.invalid
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: nn-api
+                port:
+                  name: http

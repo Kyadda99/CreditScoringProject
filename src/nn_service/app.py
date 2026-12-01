@@ -11,13 +11,13 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
+import anyio
 import redis.asyncio as redis
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from PIL import Image
 from pydantic import ValidationError
-from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 
 from api.errors import validation_error_handler
@@ -42,6 +42,9 @@ ALLOWED_FORMATS = frozenset({"PNG", "JPEG", "MPO", "TIFF"})
 # About 5000 x 5000; scanned pages are around 1000 x 750. Checked from the
 # header, before any pixel is decoded.
 MAX_IMAGE_PIXELS: int = 25_000_000
+# A decode near MAX_IMAGE_PIXELS holds about 100 MB, so the number running at
+# once, not the request rate, sets the API's peak memory.
+MAX_CONCURRENT_DECODES: int = 2
 # Multipart boundaries and part headers on top of the file itself.
 MULTIPART_OVERHEAD_BYTES: int = 64 * 1024
 REDIS_SOCKET_TIMEOUT_SECONDS: float = 5.0
@@ -130,6 +133,15 @@ def _check_image(data: bytes) -> None:
             image.load()
     except Exception:
         raise unreadable from None
+
+
+def _decode_limiter(app: FastAPI) -> anyio.CapacityLimiter:
+    """Return the app's decode limiter, created inside the running loop."""
+    limiter = getattr(app.state, "decode_limiter", None)
+    if limiter is None:
+        limiter = anyio.CapacityLimiter(MAX_CONCURRENT_DECODES)
+        app.state.decode_limiter = limiter
+    return limiter
 
 
 def _require_length(request: Request, limit: int) -> None:
@@ -242,7 +254,9 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=413, detail="File too large.")
         if not data:
             raise HTTPException(status_code=422, detail="File is empty.")
-        await run_in_threadpool(_check_image, data)
+        await anyio.to_thread.run_sync(
+            _check_image, data, limiter=_decode_limiter(request.app)
+        )
         return await _accept(request, response, "document", data)
 
     @app.post(
