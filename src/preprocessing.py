@@ -14,6 +14,7 @@ from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 from config import INFORMATIVE_MISSING, FeatureGroups
 from grouping import DefaultRateGrouper
+from transforms import BoxCoxYeoJohnson
 
 IMPUTATIONS: tuple[str, ...] = ("median", "mean", "zero_flag")
 """Missing-value treatments. `median` is the production pipeline: median fill
@@ -26,18 +27,23 @@ ENCODINGS: tuple[str, ...] = ("onehot", "default_rate")
 """Categorical encodings. `default_rate` replaces one-hot levels with
 default-rate groups learned from the training rows (`DefaultRateGrouper`)."""
 
+TRANSFORMS: tuple[str, ...] = ("none", "boxcox")
+"""Numeric transforms. `boxcox` applies `BoxCoxYeoJohnson` before imputation:
+Box-Cox on strictly positive columns, Yeo-Johnson on the rest."""
 
-def _numeric_pipeline(strategy: str, *, indicator: bool) -> Pipeline:
+
+def _numeric_pipeline(strategy: str, *, indicator: bool, power: bool) -> Pipeline:
     fill = {"fill_value": 0} if strategy == "constant" else {}
-    return Pipeline(
-        [
-            (
-                "impute",
-                SimpleImputer(strategy=strategy, add_indicator=indicator, **fill),
-            ),
-            ("scale", StandardScaler()),
-        ]
+    steps: list[tuple[str, object]] = []
+    if power:
+        # Before imputation: lambdas come from observed values, and the
+        # missing-value indicators are added after the transform.
+        steps.append(("power", BoxCoxYeoJohnson()))
+    steps.append(
+        ("impute", SimpleImputer(strategy=strategy, add_indicator=indicator, **fill))
     )
+    steps.append(("scale", StandardScaler()))
+    return Pipeline(steps)
 
 
 def build_preprocessor(
@@ -46,6 +52,7 @@ def build_preprocessor(
     *,
     imputation: str = "median",
     encoding: str = "onehot",
+    transform: str = "none",
 ) -> ColumnTransformer:
     """Assemble a preprocessor for the given column groups.
 
@@ -57,13 +64,14 @@ def build_preprocessor(
             ignored, so a dropped column cannot return.
         imputation: One of `IMPUTATIONS`.
         encoding: One of `ENCODINGS`.
+        transform: One of `TRANSFORMS`.
 
     Returns:
         An unfitted `ColumnTransformer`. Columns outside the groups are dropped
         (`remainder="drop"`), keeping the target and id out of the model.
 
     Raises:
-        ValueError: For an unknown `imputation` or `encoding`.
+        ValueError: For an unknown `imputation`, `encoding` or `transform`.
     """
     if imputation not in IMPUTATIONS:
         raise ValueError(
@@ -73,6 +81,11 @@ def build_preprocessor(
         raise ValueError(
             f"Unknown encoding {encoding!r}; allowed: {', '.join(ENCODINGS)}"
         )
+    if transform not in TRANSFORMS:
+        raise ValueError(
+            f"Unknown transform {transform!r}; allowed: {', '.join(TRANSFORMS)}"
+        )
+    power = transform == "boxcox"
 
     if imputation == "median":
         informative = [c for c in groups.numeric if c in set(informative_missing)]
@@ -83,19 +96,19 @@ def build_preprocessor(
     if imputation == "zero_flag":
         # SimpleImputer keeps an indicator only for columns with missing values
         # at fit time; a column first missing at serving is filled, not flagged.
-        numeric = _numeric_pipeline("constant", indicator=True)
+        numeric = _numeric_pipeline("constant", indicator=True, power=power)
         categorical_impute = SimpleImputer(strategy="constant", fill_value="MISSING")
         binary_impute = SimpleImputer(
             strategy="constant", fill_value=0, add_indicator=True
         )
     else:
-        numeric = _numeric_pipeline(imputation, indicator=False)
+        numeric = _numeric_pipeline(imputation, indicator=False, power=power)
         categorical_impute = SimpleImputer(strategy="most_frequent")
         binary_impute = SimpleImputer(strategy="most_frequent")
 
     # Same imputation plus a 0/1 column marking where the value was missing.
     # The indicator goes through the same StandardScaler as the value.
-    numeric_informative = _numeric_pipeline("median", indicator=True)
+    numeric_informative = _numeric_pipeline("median", indicator=True, power=power)
     if encoding == "default_rate":
         categorical = Pipeline(
             [("impute", categorical_impute), ("group", DefaultRateGrouper())]

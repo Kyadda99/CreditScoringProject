@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pandas as pd
+import pytest
 from imblearn.pipeline import Pipeline as ImbPipeline
 from sklearn.base import clone
 from sklearn.pipeline import Pipeline
@@ -69,3 +70,41 @@ def test_preprocessor_forwards_variant_options() -> None:
     assert preprocessor.imputation == "mean"
     assert preprocessor.encoding == "onehot"
     assert "numeric_informative" not in names
+
+
+def test_preprocessor_forwards_transform() -> None:
+    groups = FeatureGroups(numeric=("a",), categorical=(), binary=())
+    transformer = Preprocessor(groups, (), transform="boxcox").build_transformer()
+    numeric = dict((name, pipe) for name, pipe, _ in transformer.transformers)
+    assert "power" in numeric["numeric"].named_steps
+
+
+def test_significance_selection_inserts_select_step() -> None:
+    frame, _ = synthetic_frame()
+    pipeline = Preprocessor(_groups(frame), selection="significance").build_pipeline()
+    assert [name for name, _ in pipeline.steps] == [
+        "features",
+        "preprocessor",
+        "select",
+        "model",
+    ]
+
+
+def test_unknown_selection_raises() -> None:
+    frame, _ = synthetic_frame()
+    with pytest.raises(ValueError, match="significance"):
+        Preprocessor(_groups(frame), selection="lasso")
+
+
+def test_selector_receives_the_categorical_columns_by_name() -> None:
+    frame, target = synthetic_frame()
+    groups = _groups(frame)
+    pipeline = Preprocessor(groups, selection="significance").build_pipeline()
+    assert pipeline.named_steps["select"].categorical == tuple(groups.categorical)
+    pipeline.fit(frame, target)
+    names = pipeline[:-1].get_feature_names_out()
+    assert all(
+        name.split("__")[0]
+        in {"numeric", "numeric_informative", "categorical", "binary"}
+        for name in names
+    )

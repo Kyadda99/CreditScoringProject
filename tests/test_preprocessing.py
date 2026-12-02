@@ -217,3 +217,50 @@ def test_default_rate_encoding_replaces_one_hot(
 def test_unknown_encoding_raises(groups: FeatureGroups) -> None:
     with pytest.raises(ValueError, match="onehot"):
         build_preprocessor(groups, encoding="woe")
+
+
+def _numeric_steps(preprocessor: ColumnTransformer) -> dict[str, list[str]]:
+    return {
+        name: list(pipeline.named_steps)
+        for name, pipeline, _ in preprocessor.transformers
+        if name.startswith("numeric")
+    }
+
+
+def test_default_transform_is_unchanged(
+    groups: FeatureGroups, frame: pd.DataFrame
+) -> None:
+    informative = ("AMT_INCOME_TOTAL",)
+    default = build_preprocessor(groups, informative_missing=informative)
+    none = build_preprocessor(groups, informative_missing=informative, transform="none")
+    assert all("power" not in steps for steps in _numeric_steps(none).values())
+    assert _names(default, frame) == _names(none, frame)
+
+
+def test_boxcox_adds_power_step_to_numeric_branches(groups: FeatureGroups) -> None:
+    preprocessor = build_preprocessor(
+        groups, informative_missing=("AMT_INCOME_TOTAL",), transform="boxcox"
+    )
+    assert _numeric_steps(preprocessor) == {
+        "numeric": ["power", "impute", "scale"],
+        "numeric_informative": ["power", "impute", "scale"],
+    }
+
+
+def test_boxcox_never_sees_indicator_columns(
+    groups: FeatureGroups, frame: pd.DataFrame
+) -> None:
+    data = frame.astype({"CNT_CHILDREN": float})
+    data.loc[1, "CNT_CHILDREN"] = np.nan
+    preprocessor = build_preprocessor(
+        groups, imputation="zero_flag", transform="boxcox"
+    ).fit(data)
+    numeric = preprocessor.named_transformers_["numeric"]
+    # The power step runs before the imputer adds its indicator columns.
+    assert numeric.named_steps["power"].n_features_in_ == 2
+    assert numeric.transform(data[["AMT_INCOME_TOTAL", "CNT_CHILDREN"]]).shape[1] == 4
+
+
+def test_unknown_transform_raises(groups: FeatureGroups) -> None:
+    with pytest.raises(ValueError, match="boxcox"):
+        build_preprocessor(groups, transform="log")

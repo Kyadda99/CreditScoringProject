@@ -13,7 +13,9 @@ from sklearn.model_selection import train_test_split
 
 from comparison import (
     ALL_VARIANTS,
+    IMPUTATION_ENCODING_VARIANTS,
     LR_VARIANTS,
+    TRANSFORM_SELECTION_VARIANTS,
     XGBOOST_REFERENCE,
     ComparisonProtocol,
     Variant,
@@ -32,8 +34,10 @@ from conftest import mlflow_experiment
 from grouping import DefaultRateGrouper
 from preprocessing import ENCODINGS, IMPUTATIONS
 from preprocessor import Preprocessor
+from selection import SignificanceSelector
 from test_characterisation import synthetic_frame
 from trainer import ModelTrainer, out_of_fold_threshold
+from transforms import BoxCoxYeoJohnson
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 PROTOCOL = ComparisonProtocol(cv_splits=3)
@@ -77,13 +81,89 @@ def _run(data: _Data, variants: tuple[Variant, ...], track: bool = False) -> dic
     )
 
 
-def test_lr_variants_cover_every_imputation_and_encoding() -> None:
-    assert {(v.imputation, v.encoding) for v in LR_VARIANTS} == set(
+def test_imputation_encoding_variants_cover_every_combination() -> None:
+    assert {(v.imputation, v.encoding) for v in IMPUTATION_ENCODING_VARIANTS} == set(
         product(IMPUTATIONS, ENCODINGS)
     )
     assert all(v.arm == "class_weight" for v in LR_VARIANTS)
     assert all(v.model == "logistic_regression" for v in LR_VARIANTS)
     assert ALL_VARIANTS[-1] == XGBOOST_REFERENCE
+
+
+def test_transform_selection_variants_change_one_factor_from_production() -> None:
+    for variant in TRANSFORM_SELECTION_VARIANTS:
+        assert (variant.imputation, variant.encoding) == ("median", "onehot")
+        assert variant.arm == "class_weight"
+    assert {(v.transform, v.selection) for v in TRANSFORM_SELECTION_VARIANTS} == {
+        ("boxcox", "none"),
+        ("none", "significance"),
+        ("boxcox", "significance"),
+    }
+    assert LR_VARIANTS == (*IMPUTATION_ENCODING_VARIANTS, *TRANSFORM_SELECTION_VARIANTS)
+
+
+def test_variant_names_are_unique() -> None:
+    assert len({v.name for v in ALL_VARIANTS}) == len(ALL_VARIANTS)
+
+
+def test_variant_params_reach_the_model_step(data: _Data) -> None:
+    *_, groups = data
+    variant = Variant(
+        "x",
+        "logistic_regression",
+        "class_weight",
+        "median",
+        "onehot",
+        params=(("C", 0.01),),
+    )
+    pipeline = build_variant_pipeline(variant, groups, ENGINEERED_FEATURES, 1.0)
+    assert pipeline.named_steps["model"].C == 0.01
+
+
+def test_n_columns_counts_columns_after_selection(data: _Data) -> None:
+    X_train, y_train, X_test, y_test, groups = data
+    variant = _variant("lr__median__onehot__select")
+    pipeline = build_variant_pipeline(
+        variant, groups, ENGINEERED_FEATURES, ModelTrainer.positive_ratio(y_train)
+    )
+    scored = PROTOCOL.fit_and_score(pipeline, X_train, y_train, X_test, y_test)
+    fitted = scored.pipeline
+    width = len(fitted.named_steps["preprocessor"].get_feature_names_out())
+    assert scored.metrics["n_columns"] == fitted.named_steps["model"].n_features_in_
+    assert scored.metrics["n_columns"] <= width
+
+
+def test_fit_and_score_keeps_pipeline_and_test_proba(data: _Data) -> None:
+    X_train, y_train, X_test, y_test, groups = data
+    pipeline = build_variant_pipeline(
+        _variant("lr__median__onehot"), groups, ENGINEERED_FEATURES, 1.0
+    )
+    scored = PROTOCOL.fit_and_score(pipeline, X_train, y_train, X_test, y_test)
+    assert len(scored.test_proba) == len(X_test)
+    assert np.allclose(scored.pipeline.predict_proba(X_test)[:, 1], scored.test_proba)
+
+
+def test_new_steps_are_refitted_inside_each_fold(
+    data: _Data, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = {"power": 0, "select": 0}
+    power_fit, select_fit = BoxCoxYeoJohnson.fit, SignificanceSelector.fit
+
+    def counting_power(self, X, y=None):  # noqa: ANN001, ANN202
+        calls["power"] += 1
+        return power_fit(self, X, y)
+
+    def counting_select(self, X, y=None):  # noqa: ANN001, ANN202
+        calls["select"] += 1
+        return select_fit(self, X, y)
+
+    monkeypatch.setattr(BoxCoxYeoJohnson, "fit", counting_power)
+    monkeypatch.setattr(SignificanceSelector, "fit", counting_select)
+    _run(data, (_variant("lr__median__onehot__boxcox__select"),))
+    # The numeric and the informative-missing branch each hold a power step.
+    expected_fits = PROTOCOL.cv_splits + 1
+    assert calls["select"] == expected_fits
+    assert calls["power"] % expected_fits == 0 and calls["power"] > 0
 
 
 def test_every_model_uses_the_same_folds(data: _Data) -> None:
@@ -173,7 +253,14 @@ def test_comparison_table_is_sorted_by_oof_pr_auc() -> None:
     }
     table = comparison_table(results, variants)
     assert list(table["variant"]) == [variants[1].name, variants[0].name]
-    assert list(table.columns[:4]) == ["variant", "model", "imputation", "encoding"]
+    assert list(table.columns[:6]) == [
+        "variant",
+        "model",
+        "imputation",
+        "encoding",
+        "transform",
+        "selection",
+    ]
 
 
 def test_run_comparison_logs_one_run_per_variant(
@@ -191,6 +278,29 @@ def test_run_comparison_logs_one_run_per_variant(
     assert "metrics.oof_pr_auc" in runs.columns
     for param in ("n_engineered", "n_features", "scale_pos_weight", "cv_splits"):
         assert f"params.{param}" in runs.columns
+
+
+def test_variant_params_are_logged(
+    data: _Data, mlflow_backend: str, tmp_path: Path
+) -> None:
+    import mlflow
+
+    experiment_id = mlflow_experiment("variant-params-test", tmp_path / "artifacts")
+    mlflow.set_experiment(experiment_id=experiment_id)
+    variant = Variant(
+        "lr__c",
+        "logistic_regression",
+        "class_weight",
+        "median",
+        "onehot",
+        transform="boxcox",
+        params=(("C", 0.01),),
+    )
+    _run(data, (variant,), track=True)
+    run = mlflow.search_runs(experiment_ids=[experiment_id]).iloc[0]
+    assert run["params.C"] == "0.01"
+    assert run["params.transform"] == "boxcox"
+    assert run["params.selection"] == "none"
 
 
 def test_cs_compare_is_declared_as_a_script() -> None:

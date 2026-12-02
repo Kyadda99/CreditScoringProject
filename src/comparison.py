@@ -17,6 +17,7 @@ from itertools import product
 from pathlib import Path
 
 import mlflow
+import numpy as np
 import pandas as pd
 from sklearn.base import clone
 from sklearn.metrics import average_precision_score, roc_auc_score
@@ -43,11 +44,7 @@ COMPARISON_EXPERIMENT_NAME = "credit-scoring-lr-rework"
 
 DEFAULT_OUTPUT: Path = PROJECT_ROOT / "models" / "reports" / "lr_comparison.csv"
 
-TABLE_COLUMNS: tuple[str, ...] = (
-    "variant",
-    "model",
-    "imputation",
-    "encoding",
+METRIC_COLUMNS: tuple[str, ...] = (
     "oof_pr_auc",
     "roc_auc",
     "pr_auc",
@@ -57,6 +54,16 @@ TABLE_COLUMNS: tuple[str, ...] = (
     "threshold",
     "expected_cost",
     "n_columns",
+)
+
+TABLE_COLUMNS: tuple[str, ...] = (
+    "variant",
+    "model",
+    "imputation",
+    "encoding",
+    "transform",
+    "selection",
+    *METRIC_COLUMNS,
 )
 
 
@@ -70,6 +77,9 @@ class Variant:
         arm: Key in `IMBALANCE_STRATEGIES`.
         imputation: One of `preprocessing.IMPUTATIONS`.
         encoding: One of `preprocessing.ENCODINGS`.
+        transform: One of `preprocessing.TRANSFORMS`.
+        selection: One of `preprocessor.SELECTIONS`.
+        params: Estimator parameters set on the `model` step.
     """
 
     name: str
@@ -77,9 +87,12 @@ class Variant:
     arm: str
     imputation: str
     encoding: str
+    transform: str = "none"
+    selection: str = "none"
+    params: tuple[tuple[str, object], ...] = ()
 
 
-LR_VARIANTS: tuple[Variant, ...] = tuple(
+IMPUTATION_ENCODING_VARIANTS: tuple[Variant, ...] = tuple(
     Variant(
         f"lr__{imputation}__{encoding}",
         "logistic_regression",
@@ -88,6 +101,40 @@ LR_VARIANTS: tuple[Variant, ...] = tuple(
         encoding,
     )
     for imputation, encoding in product(IMPUTATIONS, ENCODINGS)
+)
+
+TRANSFORM_SELECTION_VARIANTS: tuple[Variant, ...] = (
+    Variant(
+        "lr__median__onehot__boxcox",
+        "logistic_regression",
+        "class_weight",
+        "median",
+        "onehot",
+        transform="boxcox",
+    ),
+    Variant(
+        "lr__median__onehot__select",
+        "logistic_regression",
+        "class_weight",
+        "median",
+        "onehot",
+        selection="significance",
+    ),
+    Variant(
+        "lr__median__onehot__boxcox__select",
+        "logistic_regression",
+        "class_weight",
+        "median",
+        "onehot",
+        transform="boxcox",
+        selection="significance",
+    ),
+)
+"""One change each from the production LR (`lr__median__onehot`)."""
+
+LR_VARIANTS: tuple[Variant, ...] = (
+    *IMPUTATION_ENCODING_VARIANTS,
+    *TRANSFORM_SELECTION_VARIANTS,
 )
 
 XGBOOST_REFERENCE = Variant(
@@ -112,20 +159,43 @@ def build_variant_pipeline(
         ratio: Negatives over positives, for class weighting.
 
     Returns:
-        An unfitted pipeline.
+        An unfitted pipeline, with `variant.params` set on the `model` step.
     """
-    return _variant_trainer(variant, groups, features).pipeline_for(
+    pipeline = _variant_trainer(variant, groups, features).pipeline_for(
         variant.model, variant.arm, ratio
     )
+    if variant.params:
+        pipeline.set_params(**{f"model__{key}": value for key, value in variant.params})
+    return pipeline
 
 
 def _variant_trainer(
     variant: Variant, groups: FeatureGroups, features: tuple[str, ...]
 ) -> ModelTrainer:
     preprocessor = Preprocessor(
-        groups, features, imputation=variant.imputation, encoding=variant.encoding
+        groups,
+        features,
+        imputation=variant.imputation,
+        encoding=variant.encoding,
+        transform=variant.transform,
+        selection=variant.selection,
     )
     return ModelTrainer(preprocessor, track=False)
+
+
+@dataclass(frozen=True)
+class ScoredModel:
+    """One variant after scoring.
+
+    Attributes:
+        metrics: See `ComparisonProtocol.score`.
+        pipeline: The pipeline fitted on the full training split.
+        test_proba: Its default probabilities on the test set.
+    """
+
+    metrics: dict[str, float]
+    pipeline: Pipeline
+    test_proba: np.ndarray
 
 
 @dataclass(frozen=True)
@@ -150,7 +220,18 @@ class ComparisonProtocol:
         X_test: pd.DataFrame,
         y_test: pd.Series,
     ) -> dict[str, float]:
-        """Score one unfitted pipeline.
+        """Return the metrics of `fit_and_score`."""
+        return self.fit_and_score(pipeline, X_train, y_train, X_test, y_test).metrics
+
+    def fit_and_score(
+        self,
+        pipeline: Pipeline,
+        X_train: pd.DataFrame,
+        y_train: pd.Series,
+        X_test: pd.DataFrame,
+        y_test: pd.Series,
+    ) -> ScoredModel:
+        """Score one unfitted pipeline and keep the fitted model.
 
         Args:
             pipeline: Unfitted pipeline.
@@ -161,7 +242,8 @@ class ComparisonProtocol:
 
         Returns:
             Test metrics at the out-of-fold threshold, plus `oof_roc_auc`,
-            `oof_pr_auc`, `oof_cost`, `fit_seconds` and `n_columns`.
+            `oof_pr_auc`, `oof_cost`, `fit_seconds` and `n_columns` (the
+            model's input width, after any selection step).
         """
         threshold, oof_cost, oof_proba = out_of_fold_threshold(
             pipeline, X_train, y_train, self.folds()
@@ -171,27 +253,24 @@ class ComparisonProtocol:
         fitted.fit(X_train, y_train)
         elapsed = time.perf_counter() - started
 
-        metrics = evaluate(
-            y_test.to_numpy(), fitted.predict_proba(X_test)[:, 1], threshold=threshold
-        )
+        test_proba = fitted.predict_proba(X_test)[:, 1]
+        metrics = evaluate(y_test.to_numpy(), test_proba, threshold=threshold)
         metrics.update(
             {
                 "oof_roc_auc": float(roc_auc_score(y_train, oof_proba)),
                 "oof_pr_auc": float(average_precision_score(y_train, oof_proba)),
                 "oof_cost": float(oof_cost),
                 "fit_seconds": float(elapsed),
-                "n_columns": float(
-                    len(fitted.named_steps["preprocessor"].get_feature_names_out())
-                ),
+                "n_columns": float(fitted.named_steps["model"].n_features_in_),
             }
         )
-        return metrics
+        return ScoredModel(metrics, fitted, test_proba)
 
 
 DEFAULT_PROTOCOL = ComparisonProtocol()
 
 
-def run_comparison(
+def score_variants(
     variants: tuple[Variant, ...],
     X_train: pd.DataFrame,
     y_train: pd.Series,
@@ -201,8 +280,8 @@ def run_comparison(
     features: tuple[str, ...],
     protocol: ComparisonProtocol = DEFAULT_PROTOCOL,
     track: bool = True,
-) -> dict[str, dict[str, float]]:
-    """Score every variant under the protocol.
+) -> dict[str, ScoredModel]:
+    """Score every variant under the protocol and keep the fitted models.
 
     Args:
         variants: Variants to score.
@@ -216,16 +295,16 @@ def run_comparison(
         track: Log one MLflow run per variant to the active experiment.
 
     Returns:
-        `{variant name: metrics}`.
+        `{variant name: scored model}`.
     """
     ratio = ModelTrainer.positive_ratio(y_train)
-    results: dict[str, dict[str, float]] = {}
+    results: dict[str, ScoredModel] = {}
     for variant in variants:
         logger.info("Scoring %s ...", variant.name)
-        trainer = _variant_trainer(variant, groups, features)
-        pipeline = trainer.pipeline_for(variant.model, variant.arm, ratio)
-        metrics = protocol.score(pipeline, X_train, y_train, X_test, y_test)
-        results[variant.name] = metrics
+        pipeline = build_variant_pipeline(variant, groups, features, ratio)
+        scored = protocol.fit_and_score(pipeline, X_train, y_train, X_test, y_test)
+        results[variant.name] = scored
+        metrics = scored.metrics
         logger.info(
             "  %-28s PR-AUC=%.4f ROC-AUC=%.4f recall=%.4f threshold=%.4f",
             variant.name,
@@ -235,17 +314,43 @@ def run_comparison(
             metrics["threshold"],
         )
         if track:
+            trainer = _variant_trainer(variant, groups, features)
             with mlflow.start_run(run_name=variant.name):
                 mlflow.log_params(
                     {
                         **trainer.run_params(variant.model, variant.arm, ratio),
                         "imputation": variant.imputation,
                         "encoding": variant.encoding,
+                        "transform": variant.transform,
+                        "selection": variant.selection,
                         "cv_splits": protocol.cv_splits,
+                        **dict(variant.params),
                     }
                 )
                 mlflow.log_metrics(metrics)
     return results
+
+
+def run_comparison(
+    variants: tuple[Variant, ...],
+    X_train: pd.DataFrame,
+    y_train: pd.Series,
+    X_test: pd.DataFrame,
+    y_test: pd.Series,
+    groups: FeatureGroups,
+    features: tuple[str, ...],
+    protocol: ComparisonProtocol = DEFAULT_PROTOCOL,
+    track: bool = True,
+) -> dict[str, dict[str, float]]:
+    """Score every variant under the protocol; see `score_variants`.
+
+    Returns:
+        `{variant name: metrics}`.
+    """
+    scored = score_variants(
+        variants, X_train, y_train, X_test, y_test, groups, features, protocol, track
+    )
+    return {name: model.metrics for name, model in scored.items()}
 
 
 def comparison_table(
@@ -270,7 +375,9 @@ def comparison_table(
             "model": by_name[name].model,
             "imputation": by_name[name].imputation,
             "encoding": by_name[name].encoding,
-            **{c: metrics.get(c) for c in TABLE_COLUMNS[4:]},
+            "transform": by_name[name].transform,
+            "selection": by_name[name].selection,
+            **{c: metrics.get(c) for c in METRIC_COLUMNS},
         }
         for name, metrics in results.items()
     ]
