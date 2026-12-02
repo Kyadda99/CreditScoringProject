@@ -247,6 +247,7 @@ kaggle.json
 docs/
 PLAN.md
 CLAUDE.md
+*.md
 
 # Kubernetes: generated dev credential, not for git.
 deploy/k8s/overlays/*/secret.env

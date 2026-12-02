@@ -134,6 +134,7 @@ keys.
 ```bash
 uv run cs-train       # Prefect flow: 3x3 model grid, champion, threshold, gate, registry
 uv run cs-tune        # optional: Optuna search for the champion family
+uv run cs-compare     # optional: LR variants vs XGBoost, each at its own out-of-fold threshold
 uv run cs-export      # registry @production -> models/pipeline.joblib
 uv run cs-serve       # http://localhost:8080
 ```

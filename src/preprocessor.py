@@ -25,21 +25,30 @@ class Preprocessor:
     Attributes:
         groups: Feature groups derived on the training frame after engineering.
         features: Names of the derived features to compute.
+        imputation: Missing-value treatment.
+        encoding: Categorical encoding.
     """
 
     def __init__(
         self,
         groups: FeatureGroups,
         features: tuple[str, ...] = ENGINEERED_FEATURES,
+        *,
+        imputation: str = "median",
+        encoding: str = "onehot",
     ) -> None:
         """Store the column contract; fit nothing.
 
         Args:
             groups: Model feature groups.
             features: Derived features; an empty tuple disables derivation.
+            imputation: Missing-value treatment, see `preprocessing.IMPUTATIONS`.
+            encoding: Categorical encoding, see `build_preprocessor`.
         """
         self.groups = groups
         self.features = features
+        self.imputation = imputation
+        self.encoding = encoding
 
     def engineer(self, frame: pd.DataFrame) -> pd.DataFrame:
         """Return the frame with derived features added.
@@ -54,7 +63,9 @@ class Preprocessor:
 
     def build_transformer(self) -> ColumnTransformer:
         """Return an unfitted `ColumnTransformer` for the feature groups."""
-        return build_preprocessor(self.groups)
+        return build_preprocessor(
+            self.groups, imputation=self.imputation, encoding=self.encoding
+        )
 
     def build_pipeline(
         self,

@@ -25,7 +25,6 @@ import pandas as pd
 from optuna.integration.mlflow import MLflowCallback
 from sklearn.model_selection import (
     StratifiedKFold,
-    cross_val_predict,
     cross_val_score,
     train_test_split,
 )
@@ -38,7 +37,7 @@ from config import (
     FeatureGroups,
 )
 from data_loader import DataLoader
-from evaluation import choose_threshold, evaluate
+from evaluation import evaluate
 from preprocessor import Preprocessor
 from quality_gate import beats_incumbent, quality_gate
 from registry import (
@@ -53,7 +52,7 @@ from registry import (
 from settings import get_training_settings
 from strategies import get_estimator_strategy, get_imbalance_strategy
 from train import write_feature_schema
-from trainer import ModelTrainer
+from trainer import ModelTrainer, out_of_fold_threshold, stratified_folds
 
 logger = logging.getLogger(__name__)
 
@@ -242,17 +241,14 @@ def tune(
     estimator.set_params(**study.best_params)
 
     # Threshold from out-of-fold predictions on train, never from test.
-    oof_proba = cross_val_predict(
+    threshold, _oof_cost, _ = out_of_fold_threshold(
         Preprocessor(groups, features).build_pipeline(
             estimator, imbalance.make_sampler()
         ),
         X_train,
         y_train,
-        cv=StratifiedKFold(n_splits=CV_SPLITS, shuffle=True, random_state=RANDOM_STATE),
-        method="predict_proba",
-        n_jobs=1,
-    )[:, 1]
-    threshold, _oof_cost = choose_threshold(y_train.to_numpy(), oof_proba)
+        stratified_folds(CV_SPLITS),
+    )
 
     pipeline = Preprocessor(groups, features).build_pipeline(
         estimator, imbalance.make_sampler()

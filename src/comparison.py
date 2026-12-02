@@ -1,0 +1,315 @@
+"""Model comparison under one protocol.
+
+Every variant is scored the same way: the same training split, the same
+seeded stratified folds, and a decision threshold chosen for that variant from
+its own out-of-fold probabilities by the cost rule (`10*FN + 1*FP`). The test
+set is scored once, at that threshold. A model scored at a threshold chosen for
+another model, or at 0.5, would be compared on calibration, not on ranking.
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import time
+from dataclasses import dataclass
+from itertools import product
+from pathlib import Path
+
+import mlflow
+import pandas as pd
+from sklearn.base import clone
+from sklearn.metrics import average_precision_score, roc_auc_score
+from sklearn.model_selection import StratifiedKFold
+from sklearn.pipeline import Pipeline
+
+from config import (
+    ENGINEERED_FEATURES,
+    MLFLOW_TRACKING_URI,
+    PROJECT_ROOT,
+    FeatureGroups,
+)
+from data_loader import DataLoader
+from evaluation import evaluate
+from preprocessing import ENCODINGS, IMPUTATIONS
+from preprocessor import Preprocessor
+from settings import get_training_settings
+from trainer import CV_SPLITS, ModelTrainer, out_of_fold_threshold, stratified_folds
+
+logger = logging.getLogger(__name__)
+
+COMPARISON_EXPERIMENT_NAME = "credit-scoring-lr-rework"
+"""A separate experiment so variant runs do not mix with the grid."""
+
+DEFAULT_OUTPUT: Path = PROJECT_ROOT / "models" / "reports" / "lr_comparison.csv"
+
+TABLE_COLUMNS: tuple[str, ...] = (
+    "variant",
+    "model",
+    "imputation",
+    "encoding",
+    "oof_pr_auc",
+    "roc_auc",
+    "pr_auc",
+    "precision",
+    "recall",
+    "f1",
+    "threshold",
+    "expected_cost",
+    "n_columns",
+)
+
+
+@dataclass(frozen=True)
+class Variant:
+    """One row of the comparison.
+
+    Attributes:
+        name: Run name and table key.
+        model: Key in `ESTIMATOR_STRATEGIES`.
+        arm: Key in `IMBALANCE_STRATEGIES`.
+        imputation: One of `preprocessing.IMPUTATIONS`.
+        encoding: One of `preprocessing.ENCODINGS`.
+    """
+
+    name: str
+    model: str
+    arm: str
+    imputation: str
+    encoding: str
+
+
+LR_VARIANTS: tuple[Variant, ...] = tuple(
+    Variant(
+        f"lr__{imputation}__{encoding}",
+        "logistic_regression",
+        "class_weight",
+        imputation,
+        encoding,
+    )
+    for imputation, encoding in product(IMPUTATIONS, ENCODINGS)
+)
+
+XGBOOST_REFERENCE = Variant(
+    "xgboost__median__onehot", "xgboost", "class_weight", "median", "onehot"
+)
+
+ALL_VARIANTS: tuple[Variant, ...] = (*LR_VARIANTS, XGBOOST_REFERENCE)
+
+
+def build_variant_pipeline(
+    variant: Variant,
+    groups: FeatureGroups,
+    features: tuple[str, ...],
+    ratio: float,
+) -> Pipeline:
+    """Return the unfitted pipeline a variant describes.
+
+    Args:
+        variant: The variant.
+        groups: Model feature groups.
+        features: Derived features to compute.
+        ratio: Negatives over positives, for class weighting.
+
+    Returns:
+        An unfitted pipeline.
+    """
+    return _variant_trainer(variant, groups, features).pipeline_for(
+        variant.model, variant.arm, ratio
+    )
+
+
+def _variant_trainer(
+    variant: Variant, groups: FeatureGroups, features: tuple[str, ...]
+) -> ModelTrainer:
+    preprocessor = Preprocessor(
+        groups, features, imputation=variant.imputation, encoding=variant.encoding
+    )
+    return ModelTrainer(preprocessor, track=False)
+
+
+@dataclass(frozen=True)
+class ComparisonProtocol:
+    """The scoring rule every variant goes through.
+
+    Attributes:
+        cv_splits: Number of stratified folds for the out-of-fold threshold.
+    """
+
+    cv_splits: int = CV_SPLITS
+
+    def folds(self) -> StratifiedKFold:
+        """Return the folds; identical for every variant."""
+        return stratified_folds(self.cv_splits)
+
+    def score(
+        self,
+        pipeline: Pipeline,
+        X_train: pd.DataFrame,
+        y_train: pd.Series,
+        X_test: pd.DataFrame,
+        y_test: pd.Series,
+    ) -> dict[str, float]:
+        """Score one unfitted pipeline.
+
+        Args:
+            pipeline: Unfitted pipeline.
+            X_train: Training features.
+            y_train: Training labels.
+            X_test: Test features.
+            y_test: Test labels.
+
+        Returns:
+            Test metrics at the out-of-fold threshold, plus `oof_roc_auc`,
+            `oof_pr_auc`, `oof_cost`, `fit_seconds` and `n_columns`.
+        """
+        threshold, oof_cost, oof_proba = out_of_fold_threshold(
+            pipeline, X_train, y_train, self.folds()
+        )
+        fitted = clone(pipeline)
+        started = time.perf_counter()
+        fitted.fit(X_train, y_train)
+        elapsed = time.perf_counter() - started
+
+        metrics = evaluate(
+            y_test.to_numpy(), fitted.predict_proba(X_test)[:, 1], threshold=threshold
+        )
+        metrics.update(
+            {
+                "oof_roc_auc": float(roc_auc_score(y_train, oof_proba)),
+                "oof_pr_auc": float(average_precision_score(y_train, oof_proba)),
+                "oof_cost": float(oof_cost),
+                "fit_seconds": float(elapsed),
+                "n_columns": float(
+                    len(fitted.named_steps["preprocessor"].get_feature_names_out())
+                ),
+            }
+        )
+        return metrics
+
+
+DEFAULT_PROTOCOL = ComparisonProtocol()
+
+
+def run_comparison(
+    variants: tuple[Variant, ...],
+    X_train: pd.DataFrame,
+    y_train: pd.Series,
+    X_test: pd.DataFrame,
+    y_test: pd.Series,
+    groups: FeatureGroups,
+    features: tuple[str, ...],
+    protocol: ComparisonProtocol = DEFAULT_PROTOCOL,
+    track: bool = True,
+) -> dict[str, dict[str, float]]:
+    """Score every variant under the protocol.
+
+    Args:
+        variants: Variants to score.
+        X_train: Training features.
+        y_train: Training labels.
+        X_test: Test features.
+        y_test: Test labels.
+        groups: Model feature groups.
+        features: Derived features to compute.
+        protocol: Scoring rule.
+        track: Log one MLflow run per variant to the active experiment.
+
+    Returns:
+        `{variant name: metrics}`.
+    """
+    ratio = ModelTrainer.positive_ratio(y_train)
+    results: dict[str, dict[str, float]] = {}
+    for variant in variants:
+        logger.info("Scoring %s ...", variant.name)
+        trainer = _variant_trainer(variant, groups, features)
+        pipeline = trainer.pipeline_for(variant.model, variant.arm, ratio)
+        metrics = protocol.score(pipeline, X_train, y_train, X_test, y_test)
+        results[variant.name] = metrics
+        logger.info(
+            "  %-28s PR-AUC=%.4f ROC-AUC=%.4f recall=%.4f threshold=%.4f",
+            variant.name,
+            metrics["pr_auc"],
+            metrics["roc_auc"],
+            metrics["recall"],
+            metrics["threshold"],
+        )
+        if track:
+            with mlflow.start_run(run_name=variant.name):
+                mlflow.log_params(
+                    {
+                        **trainer.run_params(variant.model, variant.arm, ratio),
+                        "imputation": variant.imputation,
+                        "encoding": variant.encoding,
+                        "cv_splits": protocol.cv_splits,
+                    }
+                )
+                mlflow.log_metrics(metrics)
+    return results
+
+
+def comparison_table(
+    results: dict[str, dict[str, float]], variants: tuple[Variant, ...]
+) -> pd.DataFrame:
+    """Turn `run_comparison` output into a table, descending by out-of-fold PR-AUC.
+
+    The order uses training-side scores only, so picking the top row does
+    not select a variant on the test set.
+
+    Args:
+        results: Output of `run_comparison`.
+        variants: The variants scored.
+
+    Returns:
+        One row per variant, columns `TABLE_COLUMNS`.
+    """
+    by_name = {v.name: v for v in variants}
+    rows = [
+        {
+            "variant": name,
+            "model": by_name[name].model,
+            "imputation": by_name[name].imputation,
+            "encoding": by_name[name].encoding,
+            **{c: metrics.get(c) for c in TABLE_COLUMNS[4:]},
+        }
+        for name, metrics in results.items()
+    ]
+    return (
+        pd.DataFrame(rows, columns=list(TABLE_COLUMNS))
+        .sort_values("oof_pr_auc", ascending=False)
+        .reset_index(drop=True)
+    )
+
+
+def cli() -> None:
+    """Entry point for `uv run cs-compare`."""
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    names = [v.name for v in ALL_VARIANTS]
+    parser = argparse.ArgumentParser(description="Compare model variants fairly.")
+    parser.add_argument("--variants", nargs="*", choices=names, default=names)
+    parser.add_argument("--no-track", action="store_true")
+    parser.add_argument("--no-engineered", action="store_true")
+    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    args = parser.parse_args()
+
+    variants = tuple(v for v in ALL_VARIANTS if v.name in set(args.variants))
+    features = () if args.no_engineered else ENGINEERED_FEATURES
+    loader = DataLoader.from_settings(get_training_settings())
+    X_train, X_test, y_train, y_test = loader.split(loader.load())
+    groups = loader.model_groups(X_train, features)
+
+    track = not args.no_track
+    if track:
+        mlflow.set_tracking_uri(MLFLOW_TRACKING_URI)
+        mlflow.set_experiment(COMPARISON_EXPERIMENT_NAME)
+
+    results = run_comparison(
+        variants, X_train, y_train, X_test, y_test, groups, features, track=track
+    )
+    table = comparison_table(results, variants)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    table.to_csv(args.output, index=False)
+    logger.info("Comparison table:\n%s", table.to_string(index=False))
+    if track:
+        with mlflow.start_run(run_name="summary"):
+            mlflow.log_artifact(str(args.output))

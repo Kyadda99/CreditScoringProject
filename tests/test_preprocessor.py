@@ -60,3 +60,12 @@ def test_engineer_adds_the_derived_columns_without_mutating_input() -> None:
     engineered = Preprocessor(split_feature_groups(frame)).engineer(frame)
     pd.testing.assert_frame_equal(frame, before)
     assert "CREDIT_INCOME_RATIO" in engineered.columns
+
+
+def test_preprocessor_forwards_variant_options() -> None:
+    frame, _ = synthetic_frame()
+    preprocessor = Preprocessor(_groups(frame), imputation="mean")
+    names = [name for name, _, _ in preprocessor.build_transformer().transformers]
+    assert preprocessor.imputation == "mean"
+    assert preprocessor.encoding == "onehot"
+    assert "numeric_informative" not in names

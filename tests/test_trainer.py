@@ -129,3 +129,46 @@ def test_run_params_take_the_weight_from_the_strategy_not_a_string() -> None:
     assert weighted["scale_pos_weight"] == pytest.approx(11.39)
     assert plain["scale_pos_weight"] == pytest.approx(1.0)
     assert resampled["scale_pos_weight"] == pytest.approx(1.0)
+
+
+def test_stratified_folds_are_seeded_and_shuffled() -> None:
+    from config import RANDOM_STATE
+    from trainer import stratified_folds
+
+    cv = stratified_folds(4)
+    assert cv.n_splits == 4
+    assert cv.shuffle is True
+    assert cv.random_state == RANDOM_STATE
+
+
+def test_out_of_fold_threshold_matches_manual_computation(
+    trainer_and_data: _Fixture,
+) -> None:
+    import numpy as np
+    from sklearn.base import clone
+    from sklearn.model_selection import cross_val_predict
+
+    from evaluation import choose_threshold
+    from trainer import out_of_fold_threshold, stratified_folds
+
+    trainer, X_train, y_train, _, _ = trainer_and_data
+    pipeline = trainer.pipeline_for("logistic_regression", "none", 1.0)
+    expected_proba = cross_val_predict(
+        clone(pipeline),
+        X_train,
+        y_train,
+        cv=stratified_folds(3),
+        method="predict_proba",
+    )[:, 1]
+    expected_threshold, expected_cost = choose_threshold(
+        y_train.to_numpy(), expected_proba
+    )
+
+    threshold, cost, oof_proba = out_of_fold_threshold(
+        pipeline, X_train, y_train, stratified_folds(3)
+    )
+
+    assert threshold == pytest.approx(expected_threshold)
+    assert cost == pytest.approx(expected_cost)
+    assert len(oof_proba) == len(X_train)
+    assert np.allclose(oof_proba, expected_proba)

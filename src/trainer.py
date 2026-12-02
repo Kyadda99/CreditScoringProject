@@ -11,6 +11,7 @@ import logging
 import time
 
 import mlflow
+import numpy as np
 import pandas as pd
 from sklearn.model_selection import StratifiedKFold, cross_val_predict
 from sklearn.pipeline import Pipeline
@@ -49,6 +50,46 @@ TABLE_COLUMNS: tuple[str, ...] = (
     "expected_cost",
 )
 """Comparison table columns, in reporting order."""
+
+
+def stratified_folds(n_splits: int) -> StratifiedKFold:
+    """Return the seeded, shuffled stratified folds every comparison uses.
+
+    Args:
+        n_splits: Number of folds.
+
+    Returns:
+        A `StratifiedKFold`; the same data gives the same folds on every call.
+    """
+    return StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=RANDOM_STATE)
+
+
+def out_of_fold_threshold(
+    pipeline: Pipeline,
+    X: pd.DataFrame,
+    y: pd.Series,
+    cv: StratifiedKFold,
+) -> tuple[float, float, np.ndarray]:
+    """Choose the cost-minimising threshold from out-of-fold probabilities.
+
+    Every row is scored by a clone of `pipeline` fitted on the other folds,
+    so the threshold never sees the predictions of a model trained on that
+    row. The pipeline passed in is not fitted.
+
+    Args:
+        pipeline: Unfitted pipeline.
+        X: Training features.
+        y: Training labels.
+        cv: Folds.
+
+    Returns:
+        `(threshold, cost at that threshold, out-of-fold probabilities)`.
+    """
+    oof_proba = cross_val_predict(
+        pipeline, X, y, cv=cv, method="predict_proba", n_jobs=1
+    )[:, 1]
+    threshold, cost = choose_threshold(y.to_numpy(), oof_proba)
+    return threshold, cost, oof_proba
 
 
 class ModelTrainer:
@@ -122,7 +163,7 @@ class ModelTrainer:
         positives = int(y.sum())
         return float((len(y) - positives) / positives)
 
-    def _pipeline_for(self, name: str, arm: str, ratio: float) -> Pipeline:
+    def pipeline_for(self, name: str, arm: str, ratio: float) -> Pipeline:
         """Assemble the pipeline for one grid cell.
 
         Args:
@@ -193,7 +234,7 @@ class ModelTrainer:
         results: dict[tuple[str, str], dict[str, float]] = {}
         for arm in self.arms:
             for name in self.models:
-                pipeline = self._pipeline_for(name, arm, ratio)
+                pipeline = self.pipeline_for(name, arm, ratio)
 
                 logger.info("Training %s / %s ...", name, arm)
                 started = time.perf_counter()
@@ -304,17 +345,12 @@ class ModelTrainer:
         logger.info(
             "Choosing threshold from OOF predictions (%d folds) ...", self.cv_splits
         )
-        oof_proba = cross_val_predict(
-            self._pipeline_for(model_name, arm, ratio),
+        threshold, oof_cost, _ = out_of_fold_threshold(
+            self.pipeline_for(model_name, arm, ratio),
             X_train,
             y_train,
-            cv=StratifiedKFold(
-                n_splits=self.cv_splits, shuffle=True, random_state=RANDOM_STATE
-            ),
-            method="predict_proba",
-            n_jobs=1,
-        )[:, 1]
-        threshold, oof_cost = choose_threshold(y_train.to_numpy(), oof_proba)
+            stratified_folds(self.cv_splits),
+        )
         logger.info(
             "OOF threshold: %.4f (cost %.0f). Analytic optimum for %.0f:1 is "
             "%.4f; the gap reflects calibration, not an error.",
@@ -326,7 +362,7 @@ class ModelTrainer:
 
         # Fresh pipeline: the one from cross_val_predict was fitted per
         # fold, while the champion trains on the whole training set.
-        pipeline = self._pipeline_for(model_name, arm, ratio)
+        pipeline = self.pipeline_for(model_name, arm, ratio)
         pipeline.fit(X_train, y_train)
         y_proba = pipeline.predict_proba(X_test)[:, 1]
         metrics = evaluate(y_test.to_numpy(), y_proba, threshold=threshold)

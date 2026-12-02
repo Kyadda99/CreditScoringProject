@@ -122,3 +122,98 @@ def test_informative_columns_absent_from_groups_are_ignored() -> None:
     by_name = {name: columns for name, _, columns in preprocessor.transformers}
     assert by_name["numeric"] == ["a"]
     assert "numeric_informative" not in by_name
+
+
+def _names(preprocessor: ColumnTransformer, frame: pd.DataFrame) -> list[str]:
+    return list(preprocessor.fit(frame).get_feature_names_out())
+
+
+def test_default_imputation_is_unchanged(
+    groups: FeatureGroups, frame: pd.DataFrame
+) -> None:
+    informative = ("AMT_INCOME_TOTAL",)
+    default = build_preprocessor(groups, informative_missing=informative)
+    median = build_preprocessor(
+        groups, informative_missing=informative, imputation="median"
+    )
+    assert _names(default, frame) == _names(median, frame)
+    assert [name for name, _, _ in median.transformers] == [
+        "numeric",
+        "numeric_informative",
+        "categorical",
+        "binary",
+    ]
+
+
+def test_mean_imputation_fills_with_training_mean(
+    groups: FeatureGroups, frame: pd.DataFrame
+) -> None:
+    preprocessor = build_preprocessor(
+        groups, informative_missing=("AMT_INCOME_TOTAL",), imputation="mean"
+    )
+    names = _names(preprocessor, frame)
+    imputer = preprocessor.named_transformers_["numeric"].named_steps["impute"]
+    assert imputer.statistics_[0] == pytest.approx(np.nanmean([1000, 2000, 3000]))
+    assert not any("missingindicator" in name for name in names)
+    assert "numeric_informative" not in preprocessor.named_transformers_
+
+
+def test_zero_flag_adds_a_flag_for_every_column_with_missing(
+    groups: FeatureGroups, frame: pd.DataFrame
+) -> None:
+    data = frame.astype({"CNT_CHILDREN": float, "FLAG_MOBIL": float})
+    data.loc[1, "CNT_CHILDREN"] = np.nan
+    data.loc[2, "FLAG_MOBIL"] = np.nan
+    names = _names(build_preprocessor(groups, imputation="zero_flag"), data)
+    flags = sorted(name for name in names if "missingindicator_" in name)
+    assert len(flags) == 3
+    for column in ("AMT_INCOME_TOTAL", "CNT_CHILDREN", "FLAG_MOBIL"):
+        assert any(name.endswith(f"missingindicator_{column}") for name in flags)
+
+
+def test_zero_flag_fills_missing_values_with_zero(
+    groups: FeatureGroups, frame: pd.DataFrame
+) -> None:
+    preprocessor = build_preprocessor(groups, imputation="zero_flag").fit(frame)
+    imputer = preprocessor.named_transformers_["numeric"].named_steps["impute"]
+    assert imputer.transform(frame[["AMT_INCOME_TOTAL", "CNT_CHILDREN"]])[3, 0] == 0
+
+
+def test_zero_flag_fills_missing_category_with_its_own_level(
+    groups: FeatureGroups, frame: pd.DataFrame
+) -> None:
+    # read_csv marks a missing string as NaN, not None.
+    data = frame.assign(NAME_CONTRACT_TYPE=["Cash", "Revolving", "Cash", np.nan])
+    names = _names(build_preprocessor(groups, imputation="zero_flag"), data)
+    assert any(name.endswith("NAME_CONTRACT_TYPE_MISSING") for name in names)
+
+
+def test_zero_flag_tolerates_missing_unseen_in_training(
+    groups: FeatureGroups, frame: pd.DataFrame
+) -> None:
+    preprocessor = build_preprocessor(groups, imputation="zero_flag").fit(frame)
+    row = frame.iloc[[0]].astype({"CNT_CHILDREN": float}).copy()
+    row.loc[row.index[0], "CNT_CHILDREN"] = np.nan
+    width = preprocessor.transform(frame).shape[1]
+    assert preprocessor.transform(row).shape[1] == width
+
+
+def test_unknown_imputation_raises(groups: FeatureGroups) -> None:
+    with pytest.raises(ValueError, match="median"):
+        build_preprocessor(groups, imputation="knn")
+
+
+def test_default_rate_encoding_replaces_one_hot(
+    groups: FeatureGroups, frame: pd.DataFrame
+) -> None:
+    preprocessor = build_preprocessor(groups, encoding="default_rate")
+    names = list(
+        preprocessor.fit(frame, pd.Series([0, 1, 0, 1])).get_feature_names_out()
+    )
+    assert any(name.endswith("NAME_CONTRACT_TYPE__g0") for name in names)
+    assert not any(name.endswith("NAME_CONTRACT_TYPE_Cash") for name in names)
+
+
+def test_unknown_encoding_raises(groups: FeatureGroups) -> None:
+    with pytest.raises(ValueError, match="onehot"):
+        build_preprocessor(groups, encoding="woe")

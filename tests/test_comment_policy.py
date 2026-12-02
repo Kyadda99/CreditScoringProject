@@ -63,9 +63,10 @@ EXCLUDED_PARTS = frozenset(
     }
 )
 
-# Not scanned. CLAUDE.md and PLAN.md are the planning documents themselves, so
-# banning plan references in them is meaningless, and both are gitignored.
-EXEMPT: frozenset[str] = frozenset({"CLAUDE.md", "PLAN.md"})
+# Not scanned. CLAUDE.md, PLAN.md and plan_step2.md are the planning documents
+# themselves, so banning plan references in them is meaningless, and all three
+# are gitignored.
+EXEMPT: frozenset[str] = frozenset({"CLAUDE.md", "PLAN.md", "plan_step2.md"})
 
 # This file is excluded from its own scan: it necessarily contains the Polish
 # vocabulary and the reference patterns it searches for.
