@@ -7,6 +7,7 @@ from itertools import product
 from pathlib import Path
 
 import numpy as np
+import optuna
 import pandas as pd
 import pytest
 from sklearn.model_selection import StratifiedKFold
@@ -22,6 +23,7 @@ from config import (
 )
 from lr_search import (
     GRID_SPACE,
+    OPTUNA_TRIALS,
     PRODUCTION_BASE,
     RANDOM_ITERATIONS,
     RANDOM_SPACE,
@@ -32,6 +34,7 @@ from lr_search import (
     run_searches,
     search_pipeline,
     search_table,
+    suggest_lr_params,
     tuned_variant,
 )
 from preprocessor import Preprocessor
@@ -85,11 +88,39 @@ def test_spaces_cover_c_penalty_and_class_weight() -> None:
         assert l1.ppf(0.0) == 0.0 and l1.ppf(1.0) == 1.0
 
 
-def test_run_searches_returns_both_methods(data: tuple) -> None:
+def test_optuna_space_matches_the_random_space() -> None:
+    trial = optuna.trial.FixedTrial(
+        {"C": 0.5, "l1_ratio": 0.3, "class_weight": "balanced"}
+    )
+    assert suggest_lr_params(trial) == {
+        "model__C": 0.5,
+        "model__l1_ratio": 0.3,
+        "model__class_weight": "balanced",
+    }
+    assert OPTUNA_TRIALS == RANDOM_ITERATIONS
+    c, l1 = RANDOM_SPACE["model__C"], RANDOM_SPACE["model__l1_ratio"]
+    study = optuna.create_study()
+    trial = study.ask()
+    suggest_lr_params(trial)
+    dists = trial.distributions
+    assert (dists["C"].low, dists["C"].high, dists["C"].log) == (
+        c.ppf(0.0),
+        c.ppf(1.0),
+        True,
+    )
+    assert (dists["l1_ratio"].low, dists["l1_ratio"].high) == (
+        l1.ppf(0.0),
+        l1.ppf(1.0),
+    )
+    assert list(dists["class_weight"].choices) == RANDOM_SPACE["model__class_weight"]
+
+
+def test_run_searches_returns_all_three_methods(data: tuple) -> None:
     results = _searches(data)
-    assert set(results) == {"grid", "random"}
+    assert set(results) == {"grid", "random", "optuna"}
     assert results["grid"].n_candidates == 4
     assert results["random"].n_candidates == 3
+    assert results["optuna"].n_candidates == 3
     for result in results.values():
         assert not any(key.startswith("model__") for key in result.best_params)
         assert 0.0 <= result.best_score <= 1.0
@@ -149,6 +180,43 @@ def test_random_search_is_reproducible(data: tuple) -> None:
     assert first["random"].best_params == second["random"].best_params
 
 
+def test_optuna_search_is_reproducible(data: tuple) -> None:
+    first, second = _searches(data), _searches(data)
+    assert first["optuna"].best_params == second["optuna"].best_params
+
+
+def test_optuna_uses_the_same_folds(
+    data: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    requested: list[int] = []
+    original = lr_search.stratified_folds
+
+    def recording(n_splits: int) -> StratifiedKFold:
+        requested.append(n_splits)
+        return original(n_splits)
+
+    monkeypatch.setattr(lr_search, "stratified_folds", recording)
+    _searches(data)
+    assert requested and set(requested) == {3}
+
+
+def test_run_searches_hands_back_the_optuna_study(data: tuple) -> None:
+    X, y, groups = data
+    studies: dict[str, optuna.Study] = {}
+    run_searches(
+        X,
+        y,
+        search_pipeline(_base(), groups, ENGINEERED_FEATURES, 1.0),
+        grid=SMALL_GRID,
+        random_space=SMALL_RANDOM,
+        n_iter=2,
+        cv_splits=3,
+        n_jobs=1,
+        studies=studies,
+    )
+    assert len(studies["optuna"].trials) == 2
+
+
 def _result(method: str, score: float) -> SearchResult:
     return SearchResult(method, {"C": 1.0}, score, 1, 0.0, pd.DataFrame())
 
@@ -165,6 +233,16 @@ def test_best_search_prefers_grid_on_tie() -> None:
             {"grid": _result("grid", 0.2), "random": _result("random", 0.3)}
         ).method
         == "random"
+    )
+    tied = {m: _result(m, 0.3) for m in ("optuna", "random", "grid")}
+    assert best_search(tied).method == "grid"
+    del tied["grid"]
+    assert best_search(tied).method == "random"
+    assert (
+        best_search(
+            {"grid": _result("grid", 0.2), "optuna": _result("optuna", 0.4)}
+        ).method
+        == "optuna"
     )
 
 
@@ -189,7 +267,7 @@ def test_tuned_variant_maps_class_weight_to_the_arm() -> None:
 
 def test_search_table_has_one_row_per_method(data: tuple) -> None:
     table = search_table(_searches(data))
-    assert list(table["method"]) == ["grid", "random"]
+    assert list(table["method"]) == ["grid", "random", "optuna"]
     assert list(table.columns) == [
         "method",
         "best_score",
@@ -243,13 +321,74 @@ def test_cs_tune_lr_is_declared_as_a_script() -> None:
 def test_searches_run_on_a_thread_pool(
     data: tuple, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    backends: list[str] = []
-    original = lr_search.parallel_config
+    entered: list[str] = []
+    original = lr_search.threaded
 
-    def recording(*args: object, **kwargs: object) -> object:
-        backends.append(kwargs.get("backend"))
-        return original(*args, **kwargs)
+    def recording() -> object:
+        entered.append("threading")
+        return original()
 
-    monkeypatch.setattr(lr_search, "parallel_config", recording)
+    monkeypatch.setattr(lr_search, "threaded", recording)
     _searches(data)
-    assert backends == ["threading", "threading"]
+    assert entered == ["threading", "threading", "threading"]
+
+
+def test_search_table_round_trips_at_full_precision(tmp_path: Path) -> None:
+    from lr_search import read_search_table
+
+    results = {
+        "grid": SearchResult(
+            "grid",
+            {"C": 0.1, "l1_ratio": 1.0, "class_weight": None},
+            0.2,
+            20,
+            1.0,
+            pd.DataFrame(),
+        ),
+        "optuna": SearchResult(
+            "optuna",
+            {
+                "C": 0.019978833875428235,
+                "l1_ratio": 0.13961976753478555,
+                "class_weight": "balanced",
+            },
+            0.22719634834400598,
+            20,
+            2.0,
+            pd.DataFrame(),
+        ),
+    }
+    path = tmp_path / "s.csv"
+    search_table(results).to_csv(path, index=False)
+    read = read_search_table(path)
+    assert set(read) == {"grid", "optuna"}
+    for method, result in results.items():
+        assert read[method].best_params == result.best_params
+        assert read[method].best_score == result.best_score
+    assert read["grid"].best_params["class_weight"] is None
+
+
+def test_read_search_table_names_the_command_when_missing(tmp_path: Path) -> None:
+    from lr_search import read_search_table
+
+    with pytest.raises(FileNotFoundError, match="cs-tune-lr"):
+        read_search_table(tmp_path / "missing.csv")
+
+
+def test_read_search_table_rejects_a_missing_setting(tmp_path: Path) -> None:
+    from lr_search import read_search_table
+
+    path = tmp_path / "s.csv"
+    pd.DataFrame(
+        {
+            "method": ["grid"],
+            "best_score": [0.2],
+            "C": [float("nan")],
+            "l1_ratio": [1.0],
+            "class_weight": [None],
+            "n_candidates": [20],
+            "seconds": [1.0],
+        }
+    ).to_csv(path, index=False)
+    with pytest.raises(ValueError, match="C"):
+        read_search_table(path)

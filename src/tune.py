@@ -7,17 +7,24 @@ The best parameters are refit on the full training set, never on all the data.
 Refitting on everything would consume the test set that every cross-run
 comparison in this project rests on.
 
+`--no-promote` runs the search only: the study is stored in SQLite, the best
+parameters are written to JSON and the plots are logged; nothing is refitted,
+registered or exported.
+
 `MLflowCallback` is deprecated from optuna-integration 4.9.0 and is removed in
 6.0.0. When that lands, log trial metrics directly in `objective`.
 
 Usage:
     uv run cs-tune --trials 30 --subsample 0.25
+    uv run cs-tune --no-promote
 """
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Callable
+from pathlib import Path
 
 import mlflow
 import optuna
@@ -34,6 +41,7 @@ from config import (
     ENGINEERED_FEATURES,
     MLFLOW_TRACKING_URI,
     RANDOM_STATE,
+    REPORT_DIR,
     FeatureGroups,
 )
 from data_loader import DataLoader
@@ -49,10 +57,11 @@ from registry import (
     promote,
     register,
 )
+from report_plots import plot_optuna
 from settings import get_training_settings
 from strategies import get_estimator_strategy, get_imbalance_strategy
 from train import write_feature_schema
-from trainer import ModelTrainer, out_of_fold_threshold, stratified_folds
+from trainer import ModelTrainer, out_of_fold_threshold, stratified_folds, threaded
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +80,16 @@ TUNE_EXPERIMENT_NAME = "credit-scoring-optuna"
 TUNED_MODEL = "xgboost"
 """Only the grid leader is tuned; three searches for one champion would
 cost more than the evidence supports."""
+
+STUDY_NAME = "xgboost_hpo"
+
+PARAMS_FILE = "xgb_tuned_params.json"
+"""Best parameters of the search-only run, relative to the report folder."""
+
+STORAGE_FILE = "optuna/xgboost.db"
+"""SQLite study of the search-only run, relative to the report folder."""
+
+DEFAULT_PARAMS_PATH: Path = REPORT_DIR / PARAMS_FILE
 
 
 def subsample(
@@ -150,32 +169,92 @@ def build_objective(
         pipeline = Preprocessor(groups, features).build_pipeline(
             estimator, imbalance.make_sampler()
         )
-        scores = cross_val_score(
-            pipeline,
-            X,
-            y,
-            cv=StratifiedKFold(
-                n_splits=cv_splits, shuffle=True, random_state=RANDOM_STATE
-            ),
-            scoring="average_precision",
-            n_jobs=-1,
-        )
+        with threaded():
+            scores = cross_val_score(
+                pipeline,
+                X,
+                y,
+                cv=StratifiedKFold(
+                    n_splits=cv_splits, shuffle=True, random_state=RANDOM_STATE
+                ),
+                scoring="average_precision",
+                n_jobs=-1,
+            )
         return float(scores.mean())
 
     return objective
 
 
-def make_study() -> optuna.Study:
+def make_study(
+    storage: str | None = None, study_name: str = STUDY_NAME
+) -> optuna.Study:
     """Create a reproducible study maximising PR-AUC.
+
+    Args:
+        storage: Optuna storage URL, e.g. `sqlite:///...`; in memory when
+            `None`. A stored study of the same name is deleted first, so a
+            re-run starts from zero trials.
+        study_name: Study name.
 
     Returns:
         An empty `optuna.Study` with a seeded `TPESampler`.
     """
+    if storage is not None:
+        try:
+            optuna.delete_study(study_name=study_name, storage=storage)
+        except KeyError:
+            pass
     return optuna.create_study(
         direction="maximize",
-        study_name="xgboost_hpo",
+        study_name=study_name,
+        storage=storage,
         sampler=optuna.samplers.TPESampler(seed=RANDOM_STATE),
     )
+
+
+def write_tuned_params(
+    study: optuna.Study, path: Path, *, arm: str, fraction: float, cv_splits: int
+) -> Path:
+    """Write the best parameters of a finished search, with its context, as JSON.
+
+    Args:
+        study: Finished study.
+        path: JSON file to write; parent directories are created.
+        arm: Imbalance arm the search used.
+        fraction: Fraction of the training set searched on.
+        cv_splits: Folds per trial.
+
+    Returns:
+        `path`.
+    """
+    payload = {
+        "model": TUNED_MODEL,
+        "params": study.best_params,
+        "best_cv_pr_auc": study.best_value,
+        "n_trials": len(study.trials),
+        "arm": arm,
+        "subsample_fraction": fraction,
+        "cv_splits": cv_splits,
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return path
+
+
+def read_tuned_params(path: Path = DEFAULT_PARAMS_PATH) -> dict:
+    """Read what `write_tuned_params` wrote.
+
+    Args:
+        path: JSON file.
+
+    Returns:
+        The stored dictionary.
+    """
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"{path} not found; run `uv run cs-tune --no-promote` first"
+        )
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def tune(
@@ -183,6 +262,8 @@ def tune(
     fraction: float = SUBSAMPLE_FRACTION,
     arm: str = "class_weight",
     engineered: bool = True,
+    promote_result: bool = True,
+    report_dir: Path = REPORT_DIR,
 ) -> optuna.Study:
     """Search hyperparameters and promote the result if it clears the gate.
 
@@ -191,6 +272,10 @@ def tune(
         fraction: Fraction of the training set used for the search.
         arm: Imbalance arm the champion won the grid with.
         engineered: Whether to compute derived features.
+        promote_result: When false, search only: store the study under
+            `report_dir`, write the best parameters and the plots there, and
+            return without refitting, gating, registering or exporting.
+        report_dir: Folder for the search-only outputs.
 
     Returns:
         The completed Optuna study.
@@ -213,7 +298,12 @@ def tune(
         CV_SPLITS,
     )
 
-    study = make_study()
+    storage = None
+    if not promote_result:
+        db_path = report_dir / STORAGE_FILE
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        storage = f"sqlite:///{db_path.as_posix()}"
+    study = make_study(storage=storage)
     study.optimize(
         build_objective(X_search, y_search, groups, arm, features),
         n_trials=n_trials,
@@ -231,6 +321,9 @@ def tune(
     )
     logger.info("Best CV PR-AUC: %.4f", study.best_value)
     logger.info("Best parameters: %s", study.best_params)
+    if not promote_result:
+        _record_search(study, report_dir, arm=arm, fraction=fraction)
+        return study
 
     # Refit on the full training set, never on all the data.
     ratio = ModelTrainer.positive_ratio(y_train)
@@ -305,6 +398,23 @@ def tune(
     return study
 
 
+def _record_search(
+    study: optuna.Study, report_dir: Path, *, arm: str, fraction: float
+) -> None:
+    params_path = write_tuned_params(
+        study, report_dir / PARAMS_FILE, arm=arm, fraction=fraction, cv_splits=CV_SPLITS
+    )
+    figures = plot_optuna(study, report_dir / "figures", "xgboost_optuna")
+    with mlflow.start_run(run_name="xgboost_search"):
+        mlflow.log_params(study.best_params)
+        mlflow.log_metrics(
+            {"best_cv_pr_auc": study.best_value, "n_trials": float(len(study.trials))}
+        )
+        for path in (params_path, *figures):
+            mlflow.log_artifact(str(path))
+    logger.info("Search only: best parameters written to %s", params_path)
+
+
 def cli() -> None:
     """Entry point for `uv run cs-tune`."""
     import argparse
@@ -320,6 +430,12 @@ def cli() -> None:
         help="Imbalance arm that won the grid.",
     )
     parser.add_argument("--no-engineered", action="store_true")
+    parser.add_argument(
+        "--no-promote",
+        action="store_true",
+        help="Search only: store the study, write the best parameters and plots.",
+    )
+    parser.add_argument("--report-dir", type=Path, default=REPORT_DIR)
     args = parser.parse_args()
 
     tune(
@@ -327,4 +443,6 @@ def cli() -> None:
         fraction=args.subsample,
         arm=args.arm,
         engineered=not args.no_engineered,
+        promote_result=not args.no_promote,
+        report_dir=args.report_dir,
     )

@@ -15,12 +15,14 @@ from comparison import (
     ALL_VARIANTS,
     IMPUTATION_ENCODING_VARIANTS,
     LR_VARIANTS,
+    TABLE_COLUMNS,
     TRANSFORM_SELECTION_VARIANTS,
     XGBOOST_REFERENCE,
     ComparisonProtocol,
     Variant,
     build_variant_pipeline,
     comparison_table,
+    merge_table,
     run_comparison,
 )
 from config import (
@@ -306,3 +308,55 @@ def test_variant_params_are_logged(
 def test_cs_compare_is_declared_as_a_script() -> None:
     pyproject = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text("utf-8"))
     assert pyproject["project"]["scripts"]["cs-compare"] == "comparison:cli"
+
+
+def _table(rows: dict[str, float]) -> pd.DataFrame:
+    return comparison_table(
+        {name: {"oof_pr_auc": score} for name, score in rows.items()},
+        tuple(v for v in ALL_VARIANTS if v.name in rows),
+    )
+
+
+def test_merge_table_replaces_only_rescored_rows(tmp_path: Path) -> None:
+    a, b, c = (v.name for v in LR_VARIANTS[:3])
+    path = tmp_path / "table.csv"
+    _table({a: 0.1, b: 0.2, c: 0.3}).to_csv(path, index=False)
+    merged = merge_table(path, _table({b: 0.5}), known={a, b, c})
+    assert list(merged["variant"]) == [b, c, a]
+    assert merged.set_index("variant").loc[b, "oof_pr_auc"] == 0.5
+    assert list(merged.columns) == list(TABLE_COLUMNS)
+
+
+def test_merge_table_without_existing_file_returns_new(tmp_path: Path) -> None:
+    new = _table({LR_VARIANTS[0].name: 0.1})
+    merged = merge_table(tmp_path / "missing.csv", new, known=set(new["variant"]))
+    pd.testing.assert_frame_equal(merged, new)
+
+
+def test_merge_table_drops_rows_of_unknown_variants(tmp_path: Path) -> None:
+    a, b = (v.name for v in LR_VARIANTS[:2])
+    path = tmp_path / "table.csv"
+    stale = _table({a: 0.1})
+    stale.loc[len(stale)] = {
+        **stale.iloc[0].to_dict(),
+        "variant": "lr__gone",
+        "oof_pr_auc": 0.9,
+    }
+    stale.to_csv(path, index=False)
+    merged = merge_table(path, _table({b: 0.2}), known={a, b})
+    assert list(merged["variant"]) == [b, a]
+
+
+def test_cs_compare_refuses_no_engineered_into_the_default_table(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import comparison
+
+    monkeypatch.setattr("sys.argv", ["cs-compare", "--no-engineered", "--no-track"])
+    monkeypatch.setattr(
+        comparison.DataLoader,
+        "from_settings",
+        lambda _: pytest.fail("must refuse before loading data"),
+    )
+    with pytest.raises(SystemExit):
+        comparison.cli()

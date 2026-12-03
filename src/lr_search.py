@@ -1,8 +1,8 @@
-"""Logistic regression hyperparameter search: grid vs random.
+"""Logistic regression hyperparameter search: grid vs random vs Optuna.
 
-Both searches tune the same three settings (C, the L1/L2 mix `l1_ratio` and
-the class weight) on the same stratified subsample and folds, with the same
-budget, so their best scores can be compared. The winning settings are then
+The three searches tune the same three settings (C, the L1/L2 mix `l1_ratio`
+and the class weight) on the same stratified subsample and folds, with the
+same budget, so their best scores can be compared. The winning settings are then
 scored on the full training split under the comparison protocol, and the
 final model's coefficients and odds ratios are exported.
 """
@@ -17,10 +17,11 @@ from pathlib import Path
 
 import mlflow
 import numpy as np
+import optuna
 import pandas as pd
-from joblib import parallel_config
 from scipy.stats import loguniform, uniform
-from sklearn.model_selection import GridSearchCV, RandomizedSearchCV
+from sklearn.base import clone
+from sklearn.model_selection import GridSearchCV, RandomizedSearchCV, cross_val_score
 from sklearn.pipeline import Pipeline
 
 from comparison import (
@@ -34,13 +35,14 @@ from comparison import (
 from config import (
     ENGINEERED_FEATURES,
     MLFLOW_TRACKING_URI,
-    PROJECT_ROOT,
     RANDOM_STATE,
+    REPORT_DIR,
     FeatureGroups,
 )
 from data_loader import DataLoader
+from report_plots import plot_optuna
 from settings import get_training_settings
-from trainer import CV_SPLITS, ModelTrainer, stratified_folds
+from trainer import CV_SPLITS, ModelTrainer, stratified_folds, threaded
 from tune import subsample
 
 logger = logging.getLogger(__name__)
@@ -60,7 +62,7 @@ SEARCH_TOL = 1e-3
 PRODUCTION_BASE = "lr__median__onehot"
 """The variant whose preprocessing is the production pipeline."""
 
-DEFAULT_REPORT_DIR: Path = PROJECT_ROOT / "models" / "reports"
+DEFAULT_REPORT_DIR: Path = REPORT_DIR
 
 GRID_SPACE: dict[str, list] = {
     "model__C": [0.001, 0.01, 0.1, 1.0, 10.0],
@@ -76,6 +78,15 @@ RANDOM_SPACE: dict[str, object] = {
 }
 """Values of `l1_ratio` strictly between 0 and 1 are elastic-net."""
 
+OPTUNA_TRIALS = RANDOM_ITERATIONS
+"""Optuna trials; the same budget as the random search."""
+
+METHOD_ORDER: tuple[str, ...] = ("grid", "random", "optuna")
+"""Search order, also the tie-break order of `best_search`."""
+
+SEARCH_FILE = "lr_search.csv"
+"""One row per search, written by `cs-tune-lr` into the report folder."""
+
 _PARAMS = ("C", "l1_ratio", "class_weight")
 
 
@@ -84,7 +95,7 @@ class SearchResult:
     """Outcome of one search.
 
     Attributes:
-        method: `"grid"` or `"random"`.
+        method: One of `METHOD_ORDER`.
         best_params: Best settings, keys without the `model__` prefix.
         best_score: Mean cross-validated PR-AUC of the best settings.
         n_candidates: Settings evaluated.
@@ -122,6 +133,74 @@ def search_pipeline(
     )
 
 
+def suggest_lr_params(trial: optuna.Trial) -> dict[str, object]:
+    """Sample one candidate from the space of `RANDOM_SPACE`.
+
+    Args:
+        trial: Optuna trial.
+
+    Returns:
+        `model__*` settings for the pipeline.
+    """
+    return {
+        "model__C": trial.suggest_float("C", 1e-3, 1e1, log=True),
+        "model__l1_ratio": trial.suggest_float("l1_ratio", 0.0, 1.0),
+        "model__class_weight": trial.suggest_categorical(
+            "class_weight", [None, "balanced"]
+        ),
+    }
+
+
+def run_optuna(
+    X: pd.DataFrame,
+    y: pd.Series,
+    pipeline: Pipeline,
+    *,
+    n_trials: int = OPTUNA_TRIALS,
+    cv_splits: int = CV_SPLITS,
+    n_jobs: int = -1,
+) -> tuple[SearchResult, optuna.Study]:
+    """Search the LR space with Optuna's seeded TPE sampler.
+
+    Args:
+        X: Search features.
+        y: Search labels.
+        pipeline: Unfitted pipeline with a `model` step.
+        n_trials: Trial budget.
+        cv_splits: Stratified folds.
+        n_jobs: Parallel fits per trial.
+
+    Returns:
+        `(result, study)`.
+    """
+    folds = stratified_folds(cv_splits)
+
+    def objective(trial: optuna.Trial) -> float:
+        candidate = clone(pipeline).set_params(**suggest_lr_params(trial))
+        scores = cross_val_score(
+            candidate, X, y, cv=folds, scoring="average_precision", n_jobs=n_jobs
+        )
+        return float(scores.mean())
+
+    study = optuna.create_study(
+        direction="maximize",
+        study_name="lr_hpo",
+        sampler=optuna.samplers.TPESampler(seed=RANDOM_STATE),
+    )
+    started = time.perf_counter()
+    with threaded():
+        study.optimize(objective, n_trials=n_trials)
+    result = SearchResult(
+        method="optuna",
+        best_params=dict(study.best_params),
+        best_score=float(study.best_value),
+        n_candidates=len(study.trials),
+        seconds=time.perf_counter() - started,
+        cv_results=study.trials_dataframe(),
+    )
+    return result, study
+
+
 def run_searches(
     X: pd.DataFrame,
     y: pd.Series,
@@ -132,8 +211,9 @@ def run_searches(
     n_iter: int = RANDOM_ITERATIONS,
     cv_splits: int = CV_SPLITS,
     n_jobs: int = -1,
+    studies: dict[str, optuna.Study] | None = None,
 ) -> dict[str, SearchResult]:
-    """Run the grid search and the random search on the same data and folds.
+    """Run the grid, random and Optuna searches on the same data and folds.
 
     Args:
         X: Search features.
@@ -141,12 +221,14 @@ def run_searches(
         pipeline: Unfitted pipeline with a `model` step.
         grid: Grid of `model__*` settings.
         random_space: Distributions or lists of `model__*` settings.
-        n_iter: Random-search candidates.
+        n_iter: Random-search candidates and Optuna trials.
         cv_splits: Stratified folds.
         n_jobs: Parallel fits.
+        studies: When given, the Optuna study is stored in it under
+            `"optuna"`.
 
     Returns:
-        `{"grid": ..., "random": ...}`.
+        `{"grid": ..., "random": ..., "optuna": ...}`.
     """
     common = {
         "scoring": "average_precision",
@@ -168,9 +250,7 @@ def run_searches(
     for method, search in searches.items():
         logger.info("Running %s search ...", method)
         started = time.perf_counter()
-        # loky worker processes died here with WinError 6 on their queue
-        # semaphore (Windows); saga releases the GIL, so threads run in parallel.
-        with parallel_config(backend="threading"):
+        with threaded():
             search.fit(X, y)
         cv_results = pd.DataFrame(search.cv_results_)
         results[method] = SearchResult(
@@ -184,12 +264,21 @@ def run_searches(
             seconds=time.perf_counter() - started,
             cv_results=cv_results,
         )
+    result, study = run_optuna(
+        X, y, pipeline, n_trials=n_iter, cv_splits=cv_splits, n_jobs=n_jobs
+    )
+    results["optuna"] = result
+    if studies is not None:
+        studies["optuna"] = study
     return results
 
 
 def best_search(results: dict[str, SearchResult]) -> SearchResult:
-    """Return the search with the highest score; a tie goes to the grid."""
-    return max(results.values(), key=lambda r: (r.best_score, r.method == "grid"))
+    """Return the search with the highest score; ties follow `METHOD_ORDER`."""
+    return max(
+        results.values(),
+        key=lambda r: (r.best_score, -METHOD_ORDER.index(r.method)),
+    )
 
 
 def tuned_variant(base: Variant, best_params: dict[str, object]) -> Variant:
@@ -236,6 +325,44 @@ def search_table(results: dict[str, SearchResult]) -> pd.DataFrame:
         rows,
         columns=["method", "best_score", *_PARAMS, "n_candidates", "seconds"],
     )
+
+
+def read_search_table(path: Path) -> dict[str, SearchResult]:
+    """Read what `search_table` wrote back into search results.
+
+    Floats are parsed exactly, so the settings equal the ones searched; an
+    empty class weight is `None`. `cv_results` is empty.
+
+    Args:
+        path: CSV written by `search_table`.
+
+    Returns:
+        `{method: result}`, ready for `best_search`.
+    """
+    if not path.is_file():
+        raise FileNotFoundError(f"{path} not found; run `uv run cs-tune-lr` first")
+    table = pd.read_csv(path, float_precision="round_trip")
+    results: dict[str, SearchResult] = {}
+    for row in table.to_dict("records"):
+        if row["method"] not in METHOD_ORDER:
+            raise ValueError(f"{path}: unknown search method {row['method']!r}")
+        for key in ("C", "l1_ratio"):
+            if pd.isna(row[key]):
+                raise ValueError(f"{path}: {row['method']} has no {key}")
+        weight = row["class_weight"]
+        results[row["method"]] = SearchResult(
+            method=row["method"],
+            best_params={
+                "C": float(row["C"]),
+                "l1_ratio": float(row["l1_ratio"]),
+                "class_weight": None if pd.isna(weight) else weight,
+            },
+            best_score=float(row["best_score"]),
+            n_candidates=int(row["n_candidates"]),
+            seconds=float(row["seconds"]),
+            cv_results=pd.DataFrame(),
+        )
+    return results
 
 
 def coefficient_table(fitted: Pipeline) -> pd.DataFrame:
@@ -324,12 +451,14 @@ def cli() -> None:
         ENGINEERED_FEATURES,
         ModelTrainer.positive_ratio(y_search),
     )
-    searches = run_searches(X_search, y_search, pipeline)
+    studies: dict[str, optuna.Study] = {}
+    searches = run_searches(X_search, y_search, pipeline, studies=studies)
     if track:
         for result in searches.values():
             _log_search(result, args.output_dir)
-    searches_csv = args.output_dir / "lr_search.csv"
+    searches_csv = args.output_dir / SEARCH_FILE
     search_table(searches).to_csv(searches_csv, index=False)
+    figures = plot_optuna(studies["optuna"], args.output_dir / "figures", "lr_optuna")
     winner = best_search(searches)
     logger.info("Best search: %s %s", winner.method, winner.best_params)
 
@@ -356,5 +485,5 @@ def cli() -> None:
     if track:
         with mlflow.start_run(run_name="lr_tuning_summary"):
             mlflow.log_param("final_variant", final)
-            for path in (searches_csv, tuned_csv, coefficients_csv):
+            for path in (searches_csv, tuned_csv, coefficients_csv, *figures):
                 mlflow.log_artifact(str(path))

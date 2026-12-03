@@ -27,7 +27,7 @@ from sklearn.pipeline import Pipeline
 from config import (
     ENGINEERED_FEATURES,
     MLFLOW_TRACKING_URI,
-    PROJECT_ROOT,
+    REPORT_DIR,
     FeatureGroups,
 )
 from data_loader import DataLoader
@@ -42,7 +42,7 @@ logger = logging.getLogger(__name__)
 COMPARISON_EXPERIMENT_NAME = "credit-scoring-lr-rework"
 """A separate experiment so variant runs do not mix with the grid."""
 
-DEFAULT_OUTPUT: Path = PROJECT_ROOT / "models" / "reports" / "lr_comparison.csv"
+DEFAULT_OUTPUT: Path = REPORT_DIR / "lr_comparison.csv"
 
 METRIC_COLUMNS: tuple[str, ...] = (
     "oof_pr_auc",
@@ -388,6 +388,34 @@ def comparison_table(
     )
 
 
+def merge_table(path: Path, new: pd.DataFrame, known: set[str]) -> pd.DataFrame:
+    """Merge freshly scored rows into a table saved earlier.
+
+    Rows of the saved table whose variant was scored again are replaced; rows
+    of other known variants are kept, so a run on a subset of variants does
+    not drop them. Rows of variants that no longer exist are dropped.
+
+    Args:
+        path: CSV written earlier; missing means nothing to merge.
+        new: Rows from this run, columns `TABLE_COLUMNS`.
+        known: Names of every variant the command can score.
+
+    Returns:
+        The merged table, descending by out-of-fold PR-AUC.
+    """
+    if not path.is_file():
+        return new
+    kept = pd.read_csv(path)
+    kept = kept[kept["variant"].isin(known) & ~kept["variant"].isin(new["variant"])]
+    if kept.empty:
+        return new
+    return (
+        pd.concat([kept, new], ignore_index=True)[list(TABLE_COLUMNS)]
+        .sort_values("oof_pr_auc", ascending=False)
+        .reset_index(drop=True)
+    )
+
+
 def cli() -> None:
     """Entry point for `uv run cs-compare`."""
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
@@ -398,6 +426,8 @@ def cli() -> None:
     parser.add_argument("--no-engineered", action="store_true")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     args = parser.parse_args()
+    if args.no_engineered and args.output == DEFAULT_OUTPUT:
+        parser.error("--no-engineered needs its own --output")
 
     variants = tuple(v for v in ALL_VARIANTS if v.name in set(args.variants))
     features = () if args.no_engineered else ENGINEERED_FEATURES
@@ -413,7 +443,7 @@ def cli() -> None:
     results = run_comparison(
         variants, X_train, y_train, X_test, y_test, groups, features, track=track
     )
-    table = comparison_table(results, variants)
+    table = merge_table(args.output, comparison_table(results, variants), set(names))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     table.to_csv(args.output, index=False)
     logger.info("Comparison table:\n%s", table.to_string(index=False))

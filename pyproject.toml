@@ -37,6 +37,7 @@ cs-train = "train:cli"
 cs-tune = "tune:cli"
 cs-compare = "comparison:cli"
 cs-tune-lr = "lr_search:cli"
+cs-final-compare = "final_comparison:cli"
 cs-export = "registry:cli"
 cs-serve = "api.app:main"
 cs-synthetic-artifact = "synthetic_artifact:main"
@@ -142,7 +143,7 @@ explicit = true
 # itself; delete a module and the wheel quietly loses it.
 # tests/test_packaging.py fails when a module under src/ is missing from it.
 [tool.setuptools]
-py-modules = ["config", "data", "download_data", "preprocessing", "strategies", "preprocessor", "data_loader", "trainer", "predictor", "settings", "flows", "evaluation", "artifact", "train", "eda", "quality_gate", "registry", "tune", "synthetic_artifact", "grouping", "comparison", "transforms", "selection", "lr_search"]
+py-modules = ["config", "data", "download_data", "preprocessing", "strategies", "preprocessor", "data_loader", "trainer", "predictor", "settings", "flows", "evaluation", "artifact", "train", "eda", "quality_gate", "registry", "tune", "synthetic_artifact", "grouping", "comparison", "transforms", "selection", "lr_search", "report_plots", "final_comparison"]
 
 # Sub-packages under src/, such as api/ and features/.
 [tool.setuptools.packages.find]

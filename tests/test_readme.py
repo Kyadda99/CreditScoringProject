@@ -85,3 +85,26 @@ def test_a_longer_script_name_does_not_count_for_a_shorter_one() -> None:
     assert not _names_script("uv run cs-train-text", "cs-train")
     assert _names_script("uv run cs-train  # grid", "cs-train")
     assert _names_script("`cs-train`.", "cs-train")
+
+
+def _results_section() -> str:
+    text = _readme()
+    start = text.index("\n## Results")
+    end = text.index("\n## ", start + 1)
+    return text[start:end]
+
+
+def test_readme_results_have_no_model_scored_at_half() -> None:
+    rows = [
+        [cell.strip() for cell in line.strip("|").split("|")]
+        for line in _results_section().splitlines()
+        if line.startswith("|") and not line.startswith("|---")
+    ]
+    header, body = rows[0], rows[1:]
+    column = header.index("Threshold")
+    assert body, "the Results section has no table"
+    assert all(row[column].strip("*") != "0.5" for row in body)
+
+
+def test_readme_results_say_each_model_has_its_own_threshold() -> None:
+    assert "its own out-of-fold threshold" in _results_section()

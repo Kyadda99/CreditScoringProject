@@ -59,26 +59,54 @@ curl -X POST https://credit-scoring-api-150613394923.europe-central2.run.app/sco
 ## Results
 
 Same stratified 80/20 split throughout (`random_state=42`, 61,502 test rows,
-4,965 defaulters).
+4,965 defaulters). Every model below went through one protocol: the same five
+seeded folds on the training split, and each model scored on the test set at
+its own out-of-fold threshold, chosen by the same cost rule (a missed default
+costs 10x a false alarm).
 
 | Model | Threshold | ROC-AUC | PR-AUC | Recall | Precision | Expected cost |
 |---|---|---|---|---|---|---|
-| Logistic regression (baseline) | 0.5 | 0.7515 | 0.2372 | 0.0119 | 0.5514 | 49,108 |
-| XGBoost | 0.5 | 0.7684 | 0.2626 | 0.0310 | 0.6087 | 48,209 |
-| **XGBoost (served)** | **0.0838** | **0.7684** | **0.2626** | **0.6743** | **0.1756** | **31,892** |
+| **XGBoost, defaults (served)** | **0.084** | **0.7684** | **0.2626** | **0.674** | **0.176** | **31,892** |
+| XGBoost, defaults, class weights | 0.467 | 0.7677 | 0.2611 | 0.704 | 0.170 | 31,809 |
+| XGBoost, Optuna-tuned | 0.520 | 0.7663 | 0.2583 | 0.661 | 0.179 | 31,901 |
+| Logistic regression, tuned (elastic-net) | 0.085 | 0.7499 | 0.2363 | 0.658 | 0.166 | 33,390 |
+| Logistic regression, 0-fill + flags, grouping, tuned | 0.093 | 0.7499 | 0.2356 | 0.621 | 0.175 | 33,392 |
+| Logistic regression, production pipeline | 0.530 | 0.7512 | 0.2355 | 0.635 | 0.172 | 33,252 |
+| Logistic regression, Box-Cox + significance selection | 0.527 | 0.7476 | 0.2290 | 0.639 | 0.167 | 33,730 |
 
-- **The threshold did more than the algorithm.** The decision threshold was
-  chosen on out-of-fold training predictions under a stated assumption that a
-  missed default costs 10× a false alarm. It took recall from 3% to 67% with
-  no change to the model.
-- Three algorithms × three imbalance strategies were compared. SMOTE lost to
+- **Tuned logistic regression does not keep up with XGBoost.** Mean vs
+  0-fill-plus-flag imputation, one-hot vs default-rate grouping of categories,
+  Box-Cox / Yeo-Johnson, dropping insignificant variables (Wald test) and
+  tuning C, the L1/L2 mix and the class weight were each measured: none
+  improved LR by more than 0.001 PR-AUC, variable selection cost 0.005, and
+  the helpful ones stacked in one pipeline score the same as each alone.
+  The best LR stays 0.026 PR-AUC behind, at about 5% higher expected cost.
+- **Tuning moved neither model.** Grid search, random search and Optuna over
+  the same LR space, data, folds and 20-candidate budget agree within 0.00002
+  in cross-validated PR-AUC. 30 Optuna trials for XGBoost did not beat its
+  defaults. A quality gate plus an incumbent comparison keeps a worse model
+  out of production, so the served model is unchanged.
+- **Why the gap.** Permutation importance of the served model puts two
+  external scores first, then the loan amounts (annuity, credit, goods
+  price), the third external score and age. The amounts and age act through
+  thresholds and combinations (down payment, term) that trees split on
+  directly; in the LR, age gets a coefficient near zero and the amounts only
+  moderate linear effects.
+- **The threshold sets the operating point.** At its own threshold every model
+  lands at recall 0.63-0.70 and precision 0.17-0.18. Scored at 0.5, the same
+  XGBoost catches 3% of defaulters.
+- Three algorithms x three imbalance strategies were compared. SMOTE lost to
   class weights on every algorithm. Class weights moved the operating point,
   not the ranking.
-- 30 Optuna trials did not beat XGBoost's defaults. A quality gate plus an
-  incumbent comparison keeps the worse model out of production.
 - Nine engineered features (debt-to-income, credit term, bureau inquiry total,
   external-score mean and others) are computed inside the pipeline, so the API
   accepts raw columns.
+
+Every variant, the ROC and precision-recall curves and the importance table
+are logged to the MLflow experiment `credit-scoring-lr-rework` by
+`uv run cs-final-compare`. The LR search table and Optuna plots come from
+`uv run cs-tune-lr` (same experiment), the XGBoost Optuna plots from
+`uv run cs-tune --no-promote` (experiment `credit-scoring-optuna`).
 
 ## Architecture
 
@@ -133,9 +161,10 @@ keys.
 
 ```bash
 uv run cs-train       # Prefect flow: 3x3 model grid, champion, threshold, gate, registry
-uv run cs-tune        # optional: Optuna search for the champion family
+uv run cs-tune        # optional: Optuna search for the champion family (--no-promote: search only)
 uv run cs-compare     # optional: LR variants vs XGBoost, each at its own out-of-fold threshold
-uv run cs-tune-lr     # optional: LR grid and random search, coefficients and odds ratios
+uv run cs-tune-lr     # optional: LR grid, random and Optuna search, coefficients and odds ratios
+uv run cs-final-compare  # optional: every LR variant vs tuned XGBoost, curves, importance
 uv run cs-export      # registry @production -> models/pipeline.joblib
 uv run cs-serve       # http://localhost:8080
 ```

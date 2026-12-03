@@ -172,3 +172,13 @@ def test_out_of_fold_threshold_matches_manual_computation(
     assert cost == pytest.approx(expected_cost)
     assert len(oof_proba) == len(X_train)
     assert np.allclose(oof_proba, expected_proba)
+
+
+def test_threaded_selects_the_threading_backend() -> None:
+    from joblib.parallel import ThreadingBackend, get_active_backend
+
+    from trainer import threaded
+
+    with threaded():
+        backend, _ = get_active_backend()
+    assert isinstance(backend, ThreadingBackend)

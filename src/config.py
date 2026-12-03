@@ -36,6 +36,8 @@ DOCUMENT_MAX_ASPECT_RATIO: float = 10.0
 # Pretrained weights are cached here, on the data drive.
 TORCH_CACHE_DIR: Path = DATA_DIR / "cache" / "torch"
 NN_REPORT_DIR: Path = NN_MODEL_DIR / "reports"
+# Comparison tables, search results and figures of the tabular models.
+REPORT_DIR: Path = PROJECT_ROOT / "models" / "reports"
 
 # --- Column contract -------------------------------------------------------
 

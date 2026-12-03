@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import logging
 import time
+from contextlib import AbstractContextManager
 
 import mlflow
 import numpy as np
 import pandas as pd
+from joblib import parallel_config
 from sklearn.model_selection import StratifiedKFold, cross_val_predict
 from sklearn.pipeline import Pipeline
 
@@ -62,6 +64,16 @@ def stratified_folds(n_splits: int) -> StratifiedKFold:
         A `StratifiedKFold`; the same data gives the same folds on every call.
     """
     return StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=RANDOM_STATE)
+
+
+def threaded() -> AbstractContextManager:
+    """Run joblib-parallel work in the block on threads.
+
+    Loky worker processes die here with WinError 6 on their queue semaphore
+    (Windows). The estimators searched release the GIL, so threads still run
+    in parallel.
+    """
+    return parallel_config(backend="threading")
 
 
 def out_of_fold_threshold(

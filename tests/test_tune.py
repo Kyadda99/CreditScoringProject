@@ -6,12 +6,15 @@ contract and reproducibility, not tuning quality.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import optuna
 import pandas as pd
 import pytest
 
 from config import ID_COLUMN, TARGET, FeatureGroups
+from conftest import mlflow_experiment
 
 # Optuna logs every trial at INFO; in tests that is only noise.
 optuna.logging.set_verbosity(optuna.logging.WARNING)
@@ -136,3 +139,133 @@ def test_objective_works_for_each_imbalance_arm(arm: str) -> None:
         build_objective(frame, target, _groups(), arm=arm, cv_splits=2), n_trials=1
     )
     assert study.best_value >= 0.0
+
+
+def test_objective_runs_on_a_thread_pool(monkeypatch: pytest.MonkeyPatch) -> None:
+    import tune
+
+    entered: list[bool] = []
+    original = tune.threaded
+
+    def recording() -> object:
+        entered.append(True)
+        return original()
+
+    monkeypatch.setattr(tune, "threaded", recording)
+    frame, target = _frame()
+    optuna.create_study(direction="maximize").optimize(
+        tune.build_objective(frame, target, _groups(), "none", cv_splits=2),
+        n_trials=1,
+    )
+    assert entered == [True]
+
+
+def _quadratic(trial: optuna.Trial) -> float:
+    return -((trial.suggest_float("x", -1, 1) - 0.3) ** 2)
+
+
+def test_rerun_replaces_the_stored_study(tmp_path: Path) -> None:
+    from tune import make_study
+
+    storage = f"sqlite:///{(tmp_path / 'study.db').as_posix()}"
+    make_study(storage=storage).optimize(_quadratic, n_trials=2)
+    second = make_study(storage=storage)
+    second.optimize(_quadratic, n_trials=2)
+    assert len(second.trials) == 2
+
+
+def test_tuned_params_round_trip(tmp_path: Path) -> None:
+    from tune import make_study, read_tuned_params, write_tuned_params
+
+    study = make_study()
+    study.optimize(_quadratic, n_trials=3)
+    path = write_tuned_params(
+        study, tmp_path / "params.json", arm="class_weight", fraction=0.25, cv_splits=3
+    )
+    stored = read_tuned_params(path)
+    assert stored["params"] == study.best_params
+    assert stored["best_cv_pr_auc"] == study.best_value
+    assert stored["n_trials"] == 3
+    assert stored["arm"] == "class_weight"
+    assert stored["subsample_fraction"] == 0.25
+    assert stored["cv_splits"] == 3
+    assert stored["model"] == "xgboost"
+
+
+def test_read_tuned_params_names_the_command_when_missing(tmp_path: Path) -> None:
+    from tune import read_tuned_params
+
+    with pytest.raises(FileNotFoundError, match="cs-tune --no-promote"):
+        read_tuned_params(tmp_path / "missing.json")
+
+
+class _StubLoader:
+    def __init__(self, frame: pd.DataFrame, target: pd.Series) -> None:
+        self.frame, self.target = frame, target
+
+    def load(self) -> pd.DataFrame:
+        return self.frame
+
+    def split(self, _: pd.DataFrame) -> tuple:
+        return self.frame, self.frame, self.target, self.target
+
+    def model_groups(self, *_: object) -> FeatureGroups:
+        return _groups()
+
+    def input_contract(self, _: pd.DataFrame) -> dict:
+        return {}
+
+
+def test_no_promote_never_touches_the_registry_or_artifact(
+    monkeypatch: pytest.MonkeyPatch, mlflow_backend: str, tmp_path: Path
+) -> None:
+    import tune
+
+    def forbidden(*_: object, **__: object) -> None:
+        raise AssertionError("the search-only path must not call this")
+
+    frame, target = _frame()
+    monkeypatch.setattr(
+        tune.DataLoader, "from_settings", lambda _: _StubLoader(frame, target)
+    )
+    monkeypatch.setattr(tune, "MLFLOW_TRACKING_URI", mlflow_backend)
+    for name in (
+        "save_bundle",
+        "register",
+        "promote",
+        "export_champion",
+        "write_feature_schema",
+        "quality_gate",
+        "out_of_fold_threshold",
+    ):
+        monkeypatch.setattr(tune, name, forbidden)
+    mlflow_experiment(tune.TUNE_EXPERIMENT_NAME, tmp_path / "artifacts")
+
+    study = tune.tune(
+        n_trials=2,
+        fraction=1.0,
+        engineered=False,
+        promote_result=False,
+        report_dir=tmp_path / "reports",
+    )
+    assert len(study.trials) == 2
+    assert (tmp_path / "reports" / tune.PARAMS_FILE).is_file()
+    assert (tmp_path / "reports" / tune.STORAGE_FILE).is_file()
+    assert (
+        tmp_path / "reports" / "figures" / "xgboost_optuna_optimization_history.png"
+    ).is_file()
+
+
+@pytest.mark.parametrize(
+    ("argv", "promote"), [(["cs-tune", "--no-promote"], False), (["cs-tune"], True)]
+)
+def test_cli_passes_no_promote_through(
+    monkeypatch: pytest.MonkeyPatch, argv: list[str], promote: bool
+) -> None:
+    import tune
+
+    seen: dict = {}
+    monkeypatch.setattr("sys.argv", argv)
+    monkeypatch.setattr(tune, "tune", lambda **kwargs: seen.update(kwargs))
+    tune.cli()
+    assert seen["promote_result"] is promote
