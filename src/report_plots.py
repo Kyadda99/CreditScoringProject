@@ -1,4 +1,4 @@
-"""Report figures for the model comparison: curves, importances, Optuna plots.
+"""Report figures: curves, importances, Optuna plots, regression and CV checks.
 
 Training-side only. matplotlib is imported inside each function, so importing
 this module does not pull it in.
@@ -24,6 +24,7 @@ from config import RANDOM_STATE
 
 if TYPE_CHECKING:
     import optuna
+    from matplotlib.figure import Figure
 
 DPI = 120
 
@@ -191,3 +192,124 @@ def plot_optuna(study: optuna.Study, out_dir: Path, prefix: str) -> list[Path]:
             _save(importances.figure, out_dir / f"{prefix}_param_importances.png")
         )
     return paths
+
+
+def _residual_figure(
+    y_true: np.ndarray, predictions: Mapping[str, np.ndarray], sample: int
+) -> Figure:
+    y_true = np.asarray(y_true, dtype=float)
+    rng = np.random.default_rng(RANDOM_STATE)
+    rows = np.sort(rng.choice(len(y_true), min(sample, len(y_true)), replace=False))
+    actual = y_true[rows]
+    plt = _pyplot()
+    fig, axes = plt.subplots(
+        len(predictions), 2, figsize=(11, 4 * len(predictions)), squeeze=False
+    )
+    for (name, predicted_all), (fit_ax, res_ax) in zip(
+        predictions.items(), axes, strict=True
+    ):
+        predicted = np.asarray(predicted_all, dtype=float)[rows]
+        fit_ax.scatter(actual, predicted, s=4, alpha=0.3)
+        low = min(actual.min(), predicted.min())
+        high = max(actual.max(), predicted.max())
+        fit_ax.plot([low, high], [low, high], color="C3", lw=1)
+        fit_ax.set_xscale("log")
+        fit_ax.set_yscale("log")
+        fit_ax.set_xlabel("actual")
+        fit_ax.set_ylabel("predicted")
+        fit_ax.set_title(f"{name}: predicted vs actual (line: y = x)")
+        res_ax.scatter(predicted, actual - predicted, s=4, alpha=0.3)
+        res_ax.axhline(0, color="C3", lw=1)
+        res_ax.set_xscale("log")
+        res_ax.xaxis.set_minor_formatter(plt.NullFormatter())
+        res_ax.set_xlabel("predicted")
+        res_ax.set_ylabel("residual (actual - predicted)")
+        res_ax.set_title(f"{name}: residuals")
+        for ax in (fit_ax, res_ax):
+            ax.grid(alpha=0.3)
+    return fig
+
+
+def plot_residuals(
+    y_true: np.ndarray,
+    predictions: Mapping[str, np.ndarray],
+    path: Path,
+    sample: int = 5000,
+) -> Path:
+    """Plot predicted vs actual and residuals vs predicted, one row per model.
+
+    Args:
+        y_true: True values.
+        predictions: `{model: predictions}` on the same rows.
+        path: PNG to write; parent directories are created.
+        sample: Most points drawn; the same seeded rows for every model.
+
+    Returns:
+        `path`.
+    """
+    return _save(_residual_figure(y_true, predictions, sample), path)
+
+
+def plot_alpha_curve(
+    searches: Mapping[str, pd.DataFrame], best: Mapping[str, float], path: Path
+) -> Path:
+    """Plot cross-validated RMSE against the regularisation strength.
+
+    Args:
+        searches: `{model: table}` with columns `alpha, cv_rmse, cv_rmse_std`.
+        best: `{model: chosen alpha}`, marked on each panel.
+        path: PNG to write; parent directories are created.
+
+    Returns:
+        `path`.
+    """
+    plt = _pyplot()
+    fig, axes = plt.subplots(1, len(searches), figsize=(5.5 * len(searches), 4))
+    for ax, (name, table) in zip(np.atleast_1d(axes), searches.items(), strict=True):
+        ax.errorbar(
+            table["alpha"], table["cv_rmse"], yerr=table["cv_rmse_std"], marker="o"
+        )
+        ax.axvline(best[name], color="C3", ls="--", lw=1, label="chosen")
+        ax.set_xscale("log")
+        ax.set_xlabel("alpha")
+        ax.set_ylabel("CV RMSE")
+        ax.set_title(name)
+        ax.grid(alpha=0.3)
+        ax.legend(fontsize=8)
+    return _save(fig, path)
+
+
+def plot_fold_spread(folds: pd.DataFrame, path: Path) -> Path:
+    """Plot per-fold default rate and PR-AUC for each dataset and CV strategy.
+
+    Args:
+        folds: Columns `dataset, strategy, positive_rate, pr_auc`, one row per
+            fold.
+        path: PNG to write; parent directories are created.
+
+    Returns:
+        `path`.
+    """
+    keys = list(folds.groupby(["dataset", "strategy"], sort=True).groups)
+    labels = [f"{dataset}\n{strategy}" for dataset, strategy in keys]
+    rng = np.random.default_rng(RANDOM_STATE)
+    plt = _pyplot()
+    fig, axes = plt.subplots(1, 2, figsize=(11, 4.5))
+    for ax, column, title in (
+        (axes[0], "positive_rate", "Default rate in the test fold"),
+        (axes[1], "pr_auc", "PR-AUC on the test fold"),
+    ):
+        values = [
+            folds.loc[
+                (folds["dataset"] == d) & (folds["strategy"] == s), column
+            ].to_numpy()
+            for d, s in keys
+        ]
+        ax.boxplot(values, showfliers=False)
+        for position, points in enumerate(values, start=1):
+            jitter = rng.uniform(-0.12, 0.12, len(points))
+            ax.scatter(position + jitter, points, s=8, alpha=0.6)
+        ax.set_xticks(range(1, len(keys) + 1), labels)
+        ax.set_title(title)
+        ax.grid(axis="y", alpha=0.3)
+    return _save(fig, path)

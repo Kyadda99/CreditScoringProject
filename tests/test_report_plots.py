@@ -14,8 +14,11 @@ import report_plots
 from config import RANDOM_STATE
 from report_plots import (
     param_importances,
+    plot_alpha_curve,
+    plot_fold_spread,
     plot_importance,
     plot_optuna,
+    plot_residuals,
     plot_roc_pr,
 )
 
@@ -119,3 +122,61 @@ def test_report_plots_does_not_import_matplotlib_at_module_level() -> None:
         for alias in node.names
     ] + [node.module or "" for node in tree.body if isinstance(node, ast.ImportFrom)]
     assert not any(name.startswith("matplotlib") for name in top_level)
+
+
+def _regression_predictions() -> tuple[np.ndarray, dict[str, np.ndarray]]:
+    rng = np.random.default_rng(RANDOM_STATE)
+    y = rng.uniform(1_000, 50_000, 10)
+    return y, {"linear": y * 1.1, "ridge": y * 0.9}
+
+
+def test_plot_residuals_writes_a_png(tmp_path: Path) -> None:
+    y, predictions = _regression_predictions()
+    path = plot_residuals(y, predictions, tmp_path / "figs" / "residuals.png")
+    assert path == tmp_path / "figs" / "residuals.png"
+    assert _is_png(path)
+
+
+def test_plot_residuals_samples_the_same_rows_for_every_model() -> None:
+    y, predictions = _regression_predictions()
+    fig = report_plots._residual_figure(y, predictions, sample=4)
+    scatter_axes = fig.axes[0::2]
+    assert len(scatter_axes) == 2
+    offsets = [ax.collections[0].get_offsets() for ax in scatter_axes]
+    assert [len(o) for o in offsets] == [4, 4]
+    np.testing.assert_allclose(offsets[0][:, 0], offsets[1][:, 0])
+    report_plots._pyplot().close(fig)
+
+
+def test_plot_alpha_curve_writes_a_png(tmp_path: Path) -> None:
+    search = pd.DataFrame(
+        {"alpha": [0.1, 1.0, 10.0], "cv_rmse": [3.0, 2.0, 2.5], "cv_rmse_std": 0.1}
+    )
+    path = plot_alpha_curve(
+        {"ridge": search, "lasso": search},
+        {"ridge": 1.0, "lasso": 1.0},
+        tmp_path / "alpha.png",
+    )
+    assert _is_png(path)
+
+
+def test_plot_fold_spread_writes_a_png(tmp_path: Path) -> None:
+    rng = np.random.default_rng(RANDOM_STATE)
+    rows = [
+        {
+            "dataset": dataset,
+            "strategy": strategy,
+            "seed": seed,
+            "fold": fold,
+            "n_rows": 100,
+            "positive_rate": 0.08 + rng.normal(0, 0.01),
+            "pr_auc": 0.2 + rng.normal(0, 0.02),
+            "roc_auc": 0.75,
+        }
+        for dataset in ("full", "small")
+        for strategy in ("kfold", "stratified")
+        for seed in (42, 43)
+        for fold in range(5)
+    ]
+    path = plot_fold_spread(pd.DataFrame(rows), tmp_path / "spread.png")
+    assert _is_png(path)

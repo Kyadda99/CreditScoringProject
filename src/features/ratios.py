@@ -143,3 +143,16 @@ RATIO_FUNCTIONS: dict[str, Callable[[pd.DataFrame], pd.Series]] = {
 
 The keys must match `config.ENGINEERED_FEATURES`; a test enforces that.
 """
+
+RATIO_SOURCES: dict[str, tuple[str, ...]] = {
+    "ANNUITY_INCOME_RATIO": ("AMT_ANNUITY", "AMT_INCOME_TOTAL"),
+    "CREDIT_INCOME_RATIO": ("AMT_CREDIT", "AMT_INCOME_TOTAL"),
+    "CREDIT_TERM": ("AMT_ANNUITY", "AMT_CREDIT"),
+    "EMPLOYED_AGE_RATIO": ("DAYS_BIRTH", "DAYS_EMPLOYED"),
+    "GOODS_CREDIT_RATIO": ("AMT_CREDIT", "AMT_GOODS_PRICE"),
+    "INCOME_PER_PERSON": ("AMT_INCOME_TOTAL", "CNT_FAM_MEMBERS"),
+}
+"""Feature name -> raw columns a training frame must contain to compute it.
+
+Bureau and external-score features are absent: their sources are optional.
+"""

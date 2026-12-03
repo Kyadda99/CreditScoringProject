@@ -11,8 +11,8 @@ import pytest
 from sklearn.base import clone
 
 from config import ENGINEERED_FEATURES
-from features import FLAG_NOT_EMPLOYED, FeatureEngineer
-from features.ratios import RATIO_FUNCTIONS
+from features import FLAG_NOT_EMPLOYED, FeatureEngineer, required_at_fit
+from features.ratios import RATIO_FUNCTIONS, RATIO_SOURCES
 
 
 @pytest.fixture
@@ -105,3 +105,39 @@ def test_clone_preserves_the_features_parameter() -> None:
     """`clone` requires __init__ to store its parameters unchanged."""
     engineer = FeatureEngineer(features=("CREDIT_TERM",))
     assert clone(engineer).features == ("CREDIT_TERM",)
+
+
+def test_default_features_require_the_same_seven_columns() -> None:
+    assert set(required_at_fit(ENGINEERED_FEATURES)) == {
+        "AMT_ANNUITY",
+        "AMT_CREDIT",
+        "AMT_GOODS_PRICE",
+        "AMT_INCOME_TOTAL",
+        "CNT_FAM_MEMBERS",
+        "DAYS_BIRTH",
+        "DAYS_EMPLOYED",
+    }
+
+
+def test_fit_accepts_a_frame_without_annuity_when_no_feature_uses_it(
+    frame: pd.DataFrame,
+) -> None:
+    features = tuple(
+        f
+        for f in ENGINEERED_FEATURES
+        if f not in {"ANNUITY_INCOME_RATIO", "CREDIT_TERM"}
+    )
+    without = frame.drop(columns=["AMT_ANNUITY"])
+    result = FeatureEngineer(features=features).fit(without).transform(without)
+    assert "ANNUITY_INCOME_RATIO" not in result.columns
+
+
+def test_fit_still_rejects_missing_annuity_with_default_features(
+    frame: pd.DataFrame,
+) -> None:
+    with pytest.raises(ValueError, match="AMT_ANNUITY"):
+        FeatureEngineer().fit(frame.drop(columns=["AMT_ANNUITY"]))
+
+
+def test_ratio_sources_name_only_known_features() -> None:
+    assert set(RATIO_SOURCES) <= set(RATIO_FUNCTIONS)

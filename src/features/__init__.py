@@ -16,27 +16,34 @@ from sklearn.base import BaseEstimator, TransformerMixin
 
 from config import ENGINEERED_FEATURES
 from features.cleaning import days_employed_cleaned, not_employed_flag
-from features.ratios import RATIO_FUNCTIONS
+from features.ratios import RATIO_FUNCTIONS, RATIO_SOURCES
 
 logger = logging.getLogger(__name__)
 
 FLAG_NOT_EMPLOYED = "FLAG_NOT_EMPLOYED"
 """Flag added on every transform, including when no ratios are computed."""
 
-_REQUIRED_AT_FIT: tuple[str, ...] = (
-    "AMT_ANNUITY",
-    "AMT_CREDIT",
-    "AMT_GOODS_PRICE",
-    "AMT_INCOME_TOTAL",
-    "CNT_FAM_MEMBERS",
-    "DAYS_BIRTH",
-    "DAYS_EMPLOYED",
-)
-"""Columns without which the training frame is incomplete.
+_ALWAYS_REQUIRED: tuple[str, ...] = ("DAYS_EMPLOYED",)
+"""Source of `FLAG_NOT_EMPLOYED`, which is added on every transform."""
 
-At `transform` a missing column is allowed: `/score` fields are optional and
-the imputer handles them. At `fit` it is a pipeline fault and must be loud.
-"""
+
+def required_at_fit(features: tuple[str, ...]) -> tuple[str, ...]:
+    """Return the columns a training frame needs for the given features.
+
+    At `transform` a missing column is allowed: `/score` fields are optional
+    and the imputer handles them. At `fit` it is a pipeline fault and must be
+    loud.
+
+    Args:
+        features: Names of the derived features to compute.
+
+    Returns:
+        Sorted, unique column names.
+    """
+    needed = set(_ALWAYS_REQUIRED)
+    for name in features:
+        needed.update(RATIO_SOURCES.get(name, ()))
+    return tuple(sorted(needed))
 
 
 class FeatureEngineer(BaseEstimator, TransformerMixin):
@@ -77,7 +84,7 @@ class FeatureEngineer(BaseEstimator, TransformerMixin):
         Raises:
             ValueError: When the training frame lacks a source column.
         """
-        missing = [c for c in _REQUIRED_AT_FIT if c not in X.columns]
+        missing = [c for c in required_at_fit(self.features) if c not in X.columns]
         if missing:
             raise ValueError(
                 "Training frame is missing source columns: " + ", ".join(missing)

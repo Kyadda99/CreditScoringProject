@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
-from evaluation import choose_threshold, evaluate
+from evaluation import choose_threshold, evaluate, evaluate_regression
 
 EXPECTED_KEYS = {
     "roc_auc",
@@ -201,3 +202,11 @@ def test_choose_threshold_handles_tied_probabilities() -> None:
     y_proba = np.array([0.4, 0.4, 0.4, 0.9, 0.1, 0.8])
     threshold, cost = choose_threshold(y_true, y_proba)
     assert cost == evaluate(y_true, y_proba, threshold=threshold)["expected_cost"]
+
+
+def test_evaluate_regression_on_known_values() -> None:
+    metrics = evaluate_regression(np.array([1, 2, 3, 4]), np.array([1, 2, 3, 5]))
+    assert metrics["r2"] == pytest.approx(0.8)
+    assert metrics["rmse"] == pytest.approx(0.5)
+    assert metrics["mae"] == pytest.approx(0.25)
+    assert all(type(value) is float for value in metrics.values())

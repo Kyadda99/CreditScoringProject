@@ -108,6 +108,37 @@ are logged to the MLflow experiment `credit-scoring-lr-rework` by
 `uv run cs-tune-lr` (same experiment), the XGBoost Optuna plots from
 `uv run cs-tune --no-promote` (experiment `credit-scoring-optuna`).
 
+### Regression and cross-validation
+
+A second task on the same data: predicting the loan annuity (`AMT_ANNUITY`)
+from the application, on its own unstratified 80/20 split (61,499 test rows).
+The annuity, the two engineered features computed from it and the default
+label are removed from the inputs. The same feature engineering and
+preprocessing run with a Box-Cox / Yeo-Johnson transform.
+
+| Model | Target | R2 | RMSE | MAE |
+|---|---|---|---|---|
+| Linear regression | raw | 0.666 | 8,423 | 5,683 |
+| Linear regression | log | 0.647 | 8,656 | 5,744 |
+| Ridge (alpha 1, cross-validated) | log | 0.647 | 8,655 | 5,744 |
+| Lasso (alpha 1e-5, lowest in grid) | log | 0.647 | 8,654 | 5,744 |
+
+- With 246k rows the penalties do not improve the score (train-test R2 gap
+  0.01). They change the coefficients: credit amount and goods price
+  correlate at 0.987, least squares gives them opposite signs (-0.50 /
+  +0.51), and a stronger Ridge penalty gives both the same positive weight
+  (`regression_ridge_path.csv`).
+- Residuals fan out as the annuity grows and the largest annuities are
+  under-predicted; the loan term, absent from the data, is the likely cause.
+- KFold vs StratifiedKFold on the production LR: on a 5,000-row subsample
+  KFold folds hold 6.7% to 9.9% defaulters against 8.0-8.1% stratified; on
+  the full split the drift is 0.2 points and scores do not change. The
+  classifier uses stratified folds; the regression uses KFold, as a
+  continuous target has no class to stratify on.
+
+`uv run cs-regress` and `uv run cs-cv-compare` log the tables and figures to
+the MLflow experiment `credit-scoring-ml-outcomes`.
+
 ## Architecture
 
 ```mermaid
@@ -165,6 +196,8 @@ uv run cs-tune        # optional: Optuna search for the champion family (--no-pr
 uv run cs-compare     # optional: LR variants vs XGBoost, each at its own out-of-fold threshold
 uv run cs-tune-lr     # optional: LR grid, random and Optuna search, coefficients and odds ratios
 uv run cs-final-compare  # optional: every LR variant vs tuned XGBoost, curves, importance
+uv run cs-regress     # optional: linear, Ridge and Lasso regression of the loan annuity
+uv run cs-cv-compare  # optional: KFold vs StratifiedKFold on the production LR
 uv run cs-export      # registry @production -> models/pipeline.joblib
 uv run cs-serve       # http://localhost:8080
 ```

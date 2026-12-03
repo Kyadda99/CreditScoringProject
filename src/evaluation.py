@@ -1,8 +1,9 @@
-"""Binary classification metrics.
+"""Classification and regression metrics.
 
 The dataset is imbalanced (8.07% positive), so accuracy alone says nothing: a
 model that always predicts "no default" scores 91.9%. Decision metrics are
-computed at an explicit threshold.
+computed at an explicit threshold. Regression metrics serve the continuous
+target and are reported in the target's own units.
 """
 
 from __future__ import annotations
@@ -13,9 +14,12 @@ from sklearn.metrics import (
     average_precision_score,
     confusion_matrix,
     f1_score,
+    mean_absolute_error,
     precision_score,
+    r2_score,
     recall_score,
     roc_auc_score,
+    root_mean_squared_error,
 )
 
 from config import COST_FN, COST_FP
@@ -68,6 +72,24 @@ def evaluate(
         "tp": float(tp),
         "expected_cost": float(cost_fn * fn + cost_fp * fp),
         "threshold": float(threshold),
+    }
+
+
+def evaluate_regression(y_true: np.ndarray, y_pred: np.ndarray) -> dict[str, float]:
+    """Compute regression metrics on predictions in the target's units.
+
+    Args:
+        y_true: True values.
+        y_pred: Predicted values.
+
+    Returns:
+        `r2` (share of variance explained), `rmse` (penalises large misses)
+        and `mae` (the typical miss), as plain floats.
+    """
+    return {
+        "r2": float(r2_score(y_true, y_pred)),
+        "rmse": float(root_mean_squared_error(y_true, y_pred)),
+        "mae": float(mean_absolute_error(y_true, y_pred)),
     }
 
 

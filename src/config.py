@@ -300,3 +300,6 @@ MLFLOW_TRACKING_URI: str = f"sqlite:///{(PROJECT_ROOT / 'mlflow.db').as_posix()}
 Defined here rather than in `train.py` because `registry.py` needs it too and
 importing from `train` would create a cycle.
 """
+
+ML_OUTCOMES_EXPERIMENT_NAME: str = "credit-scoring-ml-outcomes"
+"""MLflow experiment of the regression track and the CV strategy comparison."""
