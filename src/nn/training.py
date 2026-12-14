@@ -20,6 +20,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from sklearn.metrics import accuracy_score, classification_report, f1_score
+from sklearn.utils.class_weight import compute_class_weight
 from torch import Tensor, nn
 from torch.nn.utils import clip_grad_norm_
 from torch.optim import Optimizer
@@ -33,13 +34,51 @@ Inputs = Tensor | tuple[Tensor, ...]
 
 @dataclass
 class EpochRecord:
-    """Metrics of one finished epoch; `lr` is the rate the epoch trained with."""
+    """Metrics of one finished epoch; `lr` is the rate the epoch trained with.
+
+    `val_metric` is the validation score named by `metric_name`.
+    """
 
     epoch: int
     train_loss: float
     val_loss: float
-    val_macro_f1: float
+    val_metric: float
     lr: float
+    metric_name: str = "macro_f1"
+
+
+@dataclass(frozen=True)
+class ValidationMetric:
+    """A validation score computed from all logits and targets of an epoch.
+
+    Attributes:
+        name: Metric name; logged as `val_{name}`.
+        score: `(logits, targets) -> float`, higher is better.
+    """
+
+    name: str
+    score: Callable[[Tensor, Tensor], float]
+
+
+def _macro_f1(logits: Tensor, targets: Tensor) -> float:
+    return float(
+        f1_score(
+            targets.cpu().numpy(),
+            logits.argmax(dim=1).cpu().numpy(),
+            average="macro",
+            zero_division=0,
+        )
+    )
+
+
+MACRO_F1 = ValidationMetric("macro_f1", _macro_f1)
+"""Default metric of `fit`: argmax over the logits, then macro-F1."""
+
+
+def balanced_class_weights(y: np.ndarray, num_classes: int) -> torch.Tensor:
+    """Weight each class by `n / (k * count)`, as scikit-learn's "balanced"."""
+    weights = compute_class_weight("balanced", classes=np.arange(num_classes), y=y)
+    return torch.tensor(weights, dtype=torch.float32)
 
 
 class EarlyStopping:
@@ -197,6 +236,22 @@ def evaluate(
     return evaluate_with_predictions(model, loader, device, loss_fn=loss_fn)[0]
 
 
+def validate(
+    model: nn.Module,
+    loader: Iterable,
+    device: torch.device,
+    *,
+    loss_fn: nn.Module,
+    metric: ValidationMetric = MACRO_F1,
+) -> dict[str, float]:
+    """Return `{"loss", metric.name}` over every batch of `loader` in one pass."""
+    logits, targets = _collect(model, loader, device)
+    return {
+        "loss": float(loss_fn(logits, targets).item()),
+        metric.name: metric.score(logits, targets),
+    }
+
+
 def _row_weight(loss_fn: nn.Module, targets: Tensor) -> float:
     """Denominator a mean-reduced loss used for this batch.
 
@@ -247,10 +302,12 @@ def fit(
     clip_norm: float,
     on_epoch: Callable[[EpochRecord], None] | None = None,
     first_epoch: int = 1,
+    metric: ValidationMetric = MACRO_F1,
 ) -> list[EpochRecord]:
     """Train until `epochs` run out or early stopping fires.
 
-    Each epoch trains, measures validation loss with `loss_fn`, steps the
+    Each epoch trains, measures validation loss with `loss_fn` and `metric`
+    from one pass over `val_loader`, steps the
     scheduler on that loss and asks `early_stopping` whether to stop. On return
     the model holds the weights of the best validation epoch, not the last one.
 
@@ -268,6 +325,8 @@ def fit(
         on_epoch: Called with every finished epoch's record, e.g. to log it.
         first_epoch: Number of the first epoch, so a second training stage
             continues the count of the first.
+        metric: Validation score recorded per epoch; it does not drive
+            stopping, the loss does.
 
     Returns:
         One record per epoch that ran.
@@ -282,21 +341,23 @@ def fit(
         train_loss = _train_epoch(
             model, train_loader, optimizer, loss_fn, device, clip_norm
         )
-        val = evaluate(model, val_loader, device, loss_fn=loss_fn)
+        val = validate(model, val_loader, device, loss_fn=loss_fn, metric=metric)
         record = EpochRecord(
             epoch=epoch,
             train_loss=train_loss,
             val_loss=val["loss"],
-            val_macro_f1=val["macro_f1"],
+            val_metric=val[metric.name],
             lr=lr,
+            metric_name=metric.name,
         )
         history.append(record)
         logger.info(
-            "epoch %d  train_loss %.4f  val_loss %.4f  val_macro_f1 %.4f  lr %.2e",
+            "epoch %d  train_loss %.4f  val_loss %.4f  val_%s %.4f  lr %.2e",
             epoch,
             train_loss,
             record.val_loss,
-            record.val_macro_f1,
+            record.metric_name,
+            record.val_metric,
             lr,
         )
         if on_epoch is not None:
@@ -317,7 +378,7 @@ def fit(
 def plot_learning_curves(
     history: Sequence[EpochRecord], path: Path, *, best_epoch: int | None = None
 ) -> None:
-    """Plot train and validation loss, validation macro-F1 and the best epoch.
+    """Plot train and validation loss, the validation metric and the best epoch.
 
     Args:
         history: Output of `fit`.
@@ -337,19 +398,20 @@ def plot_learning_curves(
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    fig, (loss_ax, f1_ax) = plt.subplots(1, 2, figsize=(11, 4))
+    name = history[0].metric_name
+    fig, (loss_ax, metric_ax) = plt.subplots(1, 2, figsize=(11, 4))
     loss_ax.plot(epochs, [r.train_loss for r in history], marker="o", label="train")
     loss_ax.plot(epochs, [r.val_loss for r in history], marker="o", label="val")
-    f1_ax.plot(epochs, [r.val_macro_f1 for r in history], marker="o", color="C2")
-    for ax in (loss_ax, f1_ax):
+    metric_ax.plot(epochs, [r.val_metric for r in history], marker="o", color="C2")
+    for ax in (loss_ax, metric_ax):
         ax.axvline(best_epoch, color="grey", linestyle="--", label="best epoch")
         ax.set_xlabel("epoch")
         ax.grid(alpha=0.3)
     loss_ax.set_ylabel("loss")
     loss_ax.set_title("Loss")
     loss_ax.legend()
-    f1_ax.set_ylabel("macro-F1")
-    f1_ax.set_title("Validation macro-F1")
+    metric_ax.set_ylabel(name)
+    metric_ax.set_title(f"Validation {name}")
     fig.tight_layout()
     path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path, dpi=120)
@@ -456,7 +518,7 @@ def mlflow_epoch_logger(track: bool) -> Callable[[EpochRecord], None] | None:
             {
                 "train_loss": record.train_loss,
                 "val_loss": record.val_loss,
-                "val_macro_f1": record.val_macro_f1,
+                f"val_{record.metric_name}": record.val_metric,
                 "lr": record.lr,
             },
             step=record.epoch,

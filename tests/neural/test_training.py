@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest import mock
 
+import numpy as np
 import pytest
 import torch
 from torch import Tensor, nn
@@ -11,8 +13,11 @@ from torch.optim.lr_scheduler import ReduceLROnPlateau
 from torch.utils.data import DataLoader, TensorDataset
 
 from nn.training import (
+    MACRO_F1,
     EarlyStopping,
     EpochRecord,
+    ValidationMetric,
+    balanced_class_weights,
     classification_scores,
     evaluate,
     evaluate_with_predictions,
@@ -166,7 +171,7 @@ def test_records_carry_losses_and_macro_f1(tmp_path: Path) -> None:
     for record in history:
         assert record.train_loss > 0
         assert record.val_loss == pytest.approx(torch.log(torch.tensor(2.0)))
-        assert 0.0 <= record.val_macro_f1 <= 1.0
+        assert 0.0 <= record.val_metric <= 1.0
 
 
 def test_learns_a_separable_task_and_restores_the_best_epoch(tmp_path: Path) -> None:
@@ -191,7 +196,7 @@ def test_learns_a_separable_task_and_restores_the_best_epoch(tmp_path: Path) -> 
     assert evaluate(model, _separable_loader(), CPU)["loss"] == pytest.approx(
         best.val_loss, rel=1e-5
     )
-    assert history[-1].val_macro_f1 > 0.9
+    assert history[-1].val_metric > 0.9
 
 
 def test_gradient_norm_is_clipped(tmp_path: Path) -> None:
@@ -414,9 +419,9 @@ def _is_png(path: Path) -> bool:
 
 def test_plot_learning_curves_writes_a_png(tmp_path: Path) -> None:
     history = [
-        EpochRecord(epoch=1, train_loss=1.0, val_loss=0.9, val_macro_f1=0.3, lr=1e-3),
-        EpochRecord(epoch=2, train_loss=0.7, val_loss=0.8, val_macro_f1=0.4, lr=1e-3),
-        EpochRecord(epoch=3, train_loss=0.5, val_loss=0.85, val_macro_f1=0.4, lr=5e-4),
+        EpochRecord(epoch=1, train_loss=1.0, val_loss=0.9, val_metric=0.3, lr=1e-3),
+        EpochRecord(epoch=2, train_loss=0.7, val_loss=0.8, val_metric=0.4, lr=1e-3),
+        EpochRecord(epoch=3, train_loss=0.5, val_loss=0.85, val_metric=0.4, lr=5e-4),
     ]
     path = tmp_path / "plots" / "curves.png"
     plot_learning_curves(history, path)
@@ -425,8 +430,8 @@ def test_plot_learning_curves_writes_a_png(tmp_path: Path) -> None:
 
 def test_plot_learning_curves_marks_a_given_best_epoch(tmp_path: Path) -> None:
     history = [
-        EpochRecord(epoch=1, train_loss=1.0, val_loss=0.9, val_macro_f1=0.3, lr=1e-3),
-        EpochRecord(epoch=2, train_loss=0.7, val_loss=0.8, val_macro_f1=0.4, lr=1e-3),
+        EpochRecord(epoch=1, train_loss=1.0, val_loss=0.9, val_metric=0.3, lr=1e-3),
+        EpochRecord(epoch=2, train_loss=0.7, val_loss=0.8, val_metric=0.4, lr=1e-3),
     ]
     plot_learning_curves(history, tmp_path / "curves.png", best_epoch=1)
     assert _is_png(tmp_path / "curves.png")
@@ -459,3 +464,87 @@ def test_mlflow_helpers_do_nothing_without_tracking() -> None:
     with mlflow_run(False, "unused") as run_id:
         assert run_id is None
     assert mlflow_epoch_logger(False) is None
+
+
+def test_balanced_weights_upweight_the_rare_class() -> None:
+    weights = balanced_class_weights(np.array([0, 0, 0, 1]), num_classes=2)
+    torch.testing.assert_close(weights, torch.tensor([4 / 6, 4 / 2]))
+
+
+def _neg_mse(logits: Tensor, targets: Tensor) -> float:
+    return -float(((logits - targets) ** 2).mean())
+
+
+def _regression_loader(rows: int = 32) -> DataLoader:
+    generator = torch.Generator().manual_seed(1)
+    features = torch.randn(rows, 2, generator=generator)
+    targets = features.sum(dim=1, keepdim=True)
+    return DataLoader(TensorDataset(features, targets), batch_size=8)
+
+
+def test_fit_uses_the_given_metric(tmp_path: Path) -> None:
+    torch.manual_seed(0)
+    model = nn.Linear(2, 1)
+    optimizer = torch.optim.Adam(model.parameters(), lr=0.05)
+    seen: list[float] = []
+
+    def score(logits: Tensor, targets: Tensor) -> float:
+        value = _neg_mse(logits, targets)
+        seen.append(value)
+        return value
+
+    history = fit(
+        model,
+        _regression_loader(),
+        _regression_loader(),
+        epochs=3,
+        optimizer=optimizer,
+        scheduler=ReduceLROnPlateau(optimizer),
+        early_stopping=EarlyStopping(patience=5, checkpoint_path=tmp_path / "b.pt"),
+        loss_fn=nn.MSELoss(),
+        device=CPU,
+        clip_norm=1.0,
+        metric=ValidationMetric("neg_mse", score),
+    )
+    assert [record.metric_name for record in history] == ["neg_mse"] * 3
+    assert [record.val_metric for record in history] == pytest.approx(seen)
+    for record in history:
+        assert record.val_metric == pytest.approx(-record.val_loss, rel=1e-5)
+
+
+def test_fit_defaults_to_macro_f1(tmp_path: Path) -> None:
+    history, _ = _fit_flat(tmp_path, epochs=1, es_patience=5, lr_patience=5)
+    assert history[0].metric_name == "macro_f1"
+    assert MACRO_F1.name == "macro_f1"
+
+
+def test_epoch_logger_keys_by_metric_name() -> None:
+    log = mlflow_epoch_logger(True)
+    assert log is not None
+    with mock.patch("mlflow.log_metrics") as log_metrics:
+        log(EpochRecord(1, 1.0, 0.9, 0.2, 1e-3, metric_name="pr_auc"))
+        log(EpochRecord(2, 1.0, 0.9, 0.3, 1e-3))
+    first, second = (call.args[0] for call in log_metrics.call_args_list)
+    assert first["val_pr_auc"] == 0.2
+    assert "val_macro_f1" not in first
+    assert second["val_macro_f1"] == 0.3
+
+
+def test_learning_curve_panel_titled_by_metric(tmp_path: Path) -> None:
+    history = [
+        EpochRecord(1, 1.0, 0.9, 0.2, 1e-3, metric_name="pr_auc"),
+        EpochRecord(2, 0.8, 0.85, 0.25, 1e-3, metric_name="pr_auc"),
+    ]
+    import matplotlib.pyplot as plt
+
+    titles: list[str] = []
+    real_savefig = plt.Figure.savefig
+
+    def capture(fig: plt.Figure, *args: object, **kwargs: object) -> None:
+        titles.extend(ax.get_title() for ax in fig.axes)
+        real_savefig(fig, *args, **kwargs)
+
+    with mock.patch.object(plt.Figure, "savefig", capture):
+        plot_learning_curves(history, tmp_path / "curves.png")
+    assert _is_png(tmp_path / "curves.png")
+    assert "Validation pr_auc" in titles

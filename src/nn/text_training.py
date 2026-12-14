@@ -19,7 +19,6 @@ import numpy as np
 import pandas as pd
 import torch
 from sklearn.pipeline import Pipeline
-from sklearn.utils.class_weight import compute_class_weight
 from torch import nn
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 from torch.utils.data import DataLoader
@@ -31,6 +30,7 @@ from nn.text_model import TextLSTMClassifier
 from nn.tokenizer import EncodedTexts, Vocabulary
 from nn.training import (
     EarlyStopping,
+    balanced_class_weights,
     classification_scores,
     evaluate_with_predictions,
     fit,
@@ -95,12 +95,6 @@ def _indices(labels: pd.Series, classes: Sequence[str]) -> np.ndarray:
     if unknown:
         raise ValueError(f"labels not seen in training: {sorted(unknown)}")
     return labels.map(lookup).to_numpy()
-
-
-def balanced_class_weights(y: np.ndarray, num_classes: int) -> torch.Tensor:
-    """Weight each class by `n / (k * count)`, as scikit-learn's "balanced"."""
-    weights = compute_class_weight("balanced", classes=np.arange(num_classes), y=y)
-    return torch.tensor(weights, dtype=torch.float32)
 
 
 def baseline_params(pipeline: Pipeline) -> dict[str, Any]:

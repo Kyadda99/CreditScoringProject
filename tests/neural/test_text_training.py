@@ -5,7 +5,6 @@ from __future__ import annotations
 import random
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 import pytest
 import torch
@@ -16,7 +15,6 @@ from nn.baseline import build_tfidf_baseline
 from nn.text_model import TextLSTMClassifier
 from nn.text_training import (
     MAX_LEN,
-    balanced_class_weights,
     baseline_params,
     label_classes,
     run_baseline,
@@ -57,11 +55,6 @@ def _splits() -> dict[str, pd.DataFrame]:
 def test_classes_are_the_sorted_training_labels() -> None:
     train = pd.DataFrame({"label": ["wedding", "car", "car", "credit_card"]})
     assert label_classes(train) == ["car", "credit_card", "wedding"]
-
-
-def test_balanced_weights_upweight_the_rare_class() -> None:
-    weights = balanced_class_weights(np.array([0, 0, 0, 1]), num_classes=2)
-    torch.testing.assert_close(weights, torch.tensor([4 / 6, 4 / 2]))
 
 
 def test_baseline_scores_val_and_test(tmp_path: Path) -> None:

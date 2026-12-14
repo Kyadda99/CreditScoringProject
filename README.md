@@ -280,7 +280,7 @@ deploy/k8s/operations-demo.sh dev   # rolling update, rollback, scaling, slow st
 
 ## Neural networks
 
-Two classifiers built with PyTorch, each trained, regularised and evaluated on
+Three networks built with PyTorch, each trained, regularised and evaluated on
 its own data type, logged to MLflow and run as a Prefect flow.
 
 - **Document CNN.** A ResNet18 pretrained on ImageNet, given a new 16-class
@@ -292,8 +292,17 @@ its own data type, logged to MLflow and run as a Prefect flow.
   the loan purpose (12 classes) from the free text borrowers wrote on Lending
   Club applications. A TF-IDF + logistic regression baseline is trained on the
   same split with the same tokenizer and class weights.
+- **Tabular MLP.** One multilayer perceptron over the Home Credit application
+  columns: numbers are Box-Cox transformed, imputed and scaled, and each
+  categorical column gets its own embedding. The same network is trained three
+  times with a different output layer and loss: default (one logit, weighted
+  binary cross-entropy), income type (four classes, class-weighted
+  cross-entropy) and the loan annuity (one output, squared error on the log
+  amount). For income type, every input that marks pensioners almost
+  perfectly is left out: the employment columns, organisation, occupation,
+  the work-address and work-phone flags and document 6.
 
-Both use Adam with weight decay, `ReduceLROnPlateau`, gradient clipping and
+All three use Adam with weight decay, `ReduceLROnPlateau`, gradient clipping and
 early stopping that restores the best validation epoch.
 
 ### Results
@@ -323,6 +332,19 @@ Macro-F1 is the main metric because the purposes are imbalanced.
   letter and memo. At 224 x 224 pixels the text is not
   legible, so the network classifies layout.
 
+Tabular MLP on the Home Credit test rows (seed 42, best validation epoch):
+
+| Task | Result | Reference on the same rows |
+|---|---|---|
+| Default | ROC-AUC 0.755, PR-AUC 0.236 | logistic regression 0.751 / 0.236, XGBoost 0.768 / 0.263 |
+| Income type (4 classes) | accuracy 0.538, macro-F1 0.507 | always "Working": 0.516 / 0.170 |
+| Annuity | R2 0.778, RMSE 6,865, MAE 4,240 | least squares: 0.666 / 8,423 / 5,683 |
+
+- **The network matches logistic regression on default, not XGBoost.**
+  Validation loss bottoms at epoch 6 and then rises while training loss keeps
+  falling: after a few epochs the network memorises the training rows.
+- **The annuity gains most:** R2 0.778 against 0.666, MAE 25% lower.
+
 ### Data and training
 
 ```bash
@@ -331,13 +353,14 @@ uv run cs-nn-download-documents  # RVL-CDIP subset -> data/processed/documents/ 
 uv run cs-train-text             # Prefect flow: TF-IDF baseline + LSTM -> models/nn/text_lstm.pt
 uv run cs-train-documents        # Prefect flow: ResNet18 transfer learning -> models/nn/document_cnn.pt
                                  # (--no-augment / --no-pretrained train the comparison variants)
+uv run cs-train-mlp --task all   # Prefect flow: tabular MLP for default, income type and annuity
 ```
 
 `uv sync` installs PyTorch from the CUDA 13.0 index on Windows and from the
 CPU-only index on Linux, where Docker and CI run. The text download needs the
 same Kaggle credentials as `cs-download`. Training writes per-epoch metrics,
-learning curves and confusion matrices to MLflow (experiments `nn-text` and
-`nn-documents`) and to `models/nn/reports/`.
+learning curves and confusion matrices to MLflow (experiments `nn-text`,
+`nn-documents` and `nn-tabular`) and to `models/nn/reports/`.
 
 ### Run the job service
 
@@ -426,7 +449,7 @@ uv run pytest
 | [`notebooks/01-eda.ipynb`](notebooks/01-eda.ipynb) | EDA: distributions, missing data by cause, outliers, feature decisions |
 | [`src/`](src/) | Data loading, features, strategies, trainer, Prefect flow, gate, registry |
 | [`src/api/`](src/api/) | FastAPI app, schemas, middleware, events, cache |
-| [`src/nn/`](src/nn/) | Neural networks: datasets, tokenizer, CNN and LSTM, shared training loop, inference |
+| [`src/nn/`](src/nn/) | Neural networks: datasets, tokenizer, CNN, LSTM and tabular MLP, shared training loop, inference |
 | [`src/nn_service/`](src/nn_service/) | Job service: Redis queue, worker, job API |
 | [`tests/`](tests/) | pytest suite, [`tests/integration/`](tests/integration/), [`tests/load/`](tests/load/) |
 | [`Dockerfile`](Dockerfile) | Multi-stage build: `serve`, `trainer` and `nn-serve` targets |

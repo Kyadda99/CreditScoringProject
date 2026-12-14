@@ -7,6 +7,7 @@ without the orchestration.
 Usage:
     uv run cs-train-text
     uv run cs-train-documents
+    uv run cs-train-mlp --task all
 """
 
 from __future__ import annotations
@@ -23,12 +24,14 @@ from prefect import flow, task
 from prefect.cache_policies import NO_CACHE
 
 from config import (
+    DATA_PATH,
     DESCRIPTIONS_PATH,
     DOCUMENTS_DIR,
     MLFLOW_TRACKING_URI,
     NN_REPORT_DIR,
     TEXT_MODEL_PATH,
 )
+from data import load_data
 from nn.document_training import (
     DOCUMENT_EXPERIMENT_NAME,
     FINETUNE_EPOCHS,
@@ -38,6 +41,9 @@ from nn.document_training import (
     train_document_cnn,
 )
 from nn.documents_data import count_documents
+from nn.tabular_data import TABULAR_TASKS, make_splits
+from nn.tabular_training import MAX_EPOCHS as TABULAR_MAX_EPOCHS
+from nn.tabular_training import TABULAR_EXPERIMENT_NAME, train_mlp
 from nn.text_data import MIN_CLASS_COUNT, load_descriptions, split_frame
 from nn.text_training import (
     BASELINE_RUN_NAME,
@@ -48,6 +54,7 @@ from nn.text_training import (
     run_baseline,
     train_lstm,
 )
+from settings import get_training_settings
 
 logger = logging.getLogger(__name__)
 
@@ -356,6 +363,122 @@ def documents_main() -> None:
         finetune_epochs=args.finetune_epochs,
         num_workers=args.num_workers,
         track=args.track,
+    )
+
+
+@task(retries=2, retry_delay_seconds=10)
+def load_application_task(path: Path) -> pd.DataFrame:
+    """Load and clean the application table; retries because the read can fail."""
+    return load_data(path)
+
+
+@task(cache_policy=NO_CACHE)
+def mlp_task(
+    task_name: str,
+    frame: pd.DataFrame,
+    test_size: float,
+    report_dir: Path,
+    epochs: int,
+    track: bool,
+    device: str | None,
+) -> dict[str, Any]:
+    """Split the frame for one task, train the MLP and score it on test."""
+    result = train_mlp(
+        make_splits(task_name, frame, test_size=test_size),
+        report_dir=report_dir,
+        track=track,
+        epochs=epochs,
+        device=torch.device(device) if device is not None else None,
+    )
+    return {
+        "run_id": result.run_id,
+        "metrics": result.metrics,
+        "best_epoch": result.best_epoch,
+        "epochs_run": result.epochs_run,
+        "n_parameters": result.n_parameters,
+    }
+
+
+@flow(name="tabular_training")
+def tabular_training_flow(
+    data_path: Path = DATA_PATH,
+    tasks: tuple[str, ...] = TABULAR_TASKS,
+    report_dir: Path = NN_REPORT_DIR,
+    epochs: int = TABULAR_MAX_EPOCHS,
+    track: bool = True,
+    device: str | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Train the tabular MLP once per task on the Home Credit applications.
+
+    Args:
+        data_path: `application_train.csv`. The test share comes from
+            `TrainingSettings` (`CS_TEST_SIZE`), as for the classical models.
+        tasks: Any of `TABULAR_TASKS`, run in this order.
+        report_dir: Where plots and reports are written.
+        epochs: Upper bound on epochs per task.
+        track: Record each run in the MLflow experiment `nn-tabular`.
+        device: Torch device name; the best available when `None`.
+
+    Returns:
+        `{task: {"run_id", "metrics", "best_epoch", "epochs_run", "n_parameters"}}`.
+    """
+    if track:
+        mlflow.set_tracking_uri(MLFLOW_TRACKING_URI)
+        mlflow.set_experiment(TABULAR_EXPERIMENT_NAME)
+    report_dir.mkdir(parents=True, exist_ok=True)
+    frame = load_application_task(data_path)
+    test_size = get_training_settings().test_size
+    results = {
+        name: mlp_task(name, frame, test_size, report_dir, epochs, track, device)
+        for name in tasks
+    }
+    for name, result in results.items():
+        logger.info("%s: %s", name, result["metrics"])
+    return results
+
+
+def selected_tasks(choice: str) -> tuple[str, ...]:
+    """Expand the `--task` value into the tasks to run."""
+    return TABULAR_TASKS if choice == "all" else (choice,)
+
+
+def build_tabular_parser() -> argparse.ArgumentParser:
+    """CLI for `cs-train-mlp`."""
+    parser = argparse.ArgumentParser(
+        description="Train the tabular MLP for default, income type and annuity."
+    )
+    parser.add_argument("--data", type=Path, default=DATA_PATH)
+    parser.add_argument("--task", choices=[*TABULAR_TASKS, "all"], default="all")
+    parser.add_argument(
+        "--epochs",
+        type=_positive_int,
+        default=TABULAR_MAX_EPOCHS,
+        help="Upper bound; early stopping usually ends sooner.",
+    )
+    parser.add_argument("--report-dir", type=Path, default=NN_REPORT_DIR)
+    parser.add_argument("--device", default=None, help="e.g. cpu or cuda.")
+    parser.add_argument(
+        "--track",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Record the runs in MLflow; --no-track skips it.",
+    )
+    return parser
+
+
+def tabular_main() -> None:
+    """Entry point for `uv run cs-train-mlp`."""
+    logging.basicConfig(
+        level=logging.INFO, format="%(levelname)s %(message)s", force=True
+    )
+    args = build_tabular_parser().parse_args()
+    tabular_training_flow(
+        data_path=args.data,
+        tasks=selected_tasks(args.task),
+        report_dir=args.report_dir,
+        epochs=args.epochs,
+        track=args.track,
+        device=args.device,
     )
 
 

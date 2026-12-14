@@ -213,7 +213,7 @@ def test_head_stage_optimises_only_the_head_and_the_best_stage_is_shipped(
 
     monkeypatch.setattr(document_training, "build_document_cnn", build)
     monkeypatch.setattr(document_training, "_adam", adam)
-    monkeypatch.setattr(training, "evaluate", scripted_evaluate)
+    monkeypatch.setattr(training, "validate", scripted_evaluate)
 
     result = _train(documents, tmp_path, pretrained=True)
 

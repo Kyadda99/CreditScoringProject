@@ -13,6 +13,7 @@ from prefect.testing.utilities import prefect_test_harness
 
 from conftest import mlflow_experiment
 from neural.test_document_training import write_tiny_documents
+from neural.test_tabular_data import tabular_frame
 from neural.test_text_training import synthetic_descriptions
 from nn import flows
 from nn.artifact import load_nn_bundle
@@ -22,7 +23,11 @@ from nn.document_training import (
     HEAD_EPOCHS,
     NUM_WORKERS,
 )
+from nn.tabular_data import TABULAR_TASKS
+from nn.tabular_training import MAX_EPOCHS as TABULAR_MAX_EPOCHS
+from nn.tabular_training import MLPResult
 from nn.text_training import TEXT_EXPERIMENT_NAME
+from settings import TrainingSettings
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -262,3 +267,94 @@ def test_document_flow_records_the_run(tmp_path: Path, document_tracking: str) -
         "resnet18_scratch_aug_learning_curves.png",
         "resnet18_scratch_aug_confusion_matrix.png",
     } <= artifacts
+
+
+def test_tabular_parser_defaults_to_every_task() -> None:
+    args = flows.build_tabular_parser().parse_args([])
+    assert flows.selected_tasks(args.task) == TABULAR_TASKS
+    assert args.epochs == TABULAR_MAX_EPOCHS
+    assert args.track is True
+    assert args.device is None
+
+
+def test_tabular_parser_reads_one_task() -> None:
+    args = flows.build_tabular_parser().parse_args(
+        ["--task", "binary", "--epochs", "2", "--no-track", "--device", "cpu"]
+    )
+    assert flows.selected_tasks(args.task) == ("binary",)
+    assert (args.epochs, args.track, args.device) == (2, False, "cpu")
+
+
+@pytest.mark.parametrize("argv", [["--epochs", "0"], ["--task", "ranking"]])
+def test_tabular_parser_rejects_bad_values(argv: list[str]) -> None:
+    with pytest.raises(SystemExit):
+        flows.build_tabular_parser().parse_args(argv)
+
+
+def test_tabular_flow_loads_once_and_trains_each_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loads: list[Path] = []
+    trained: list[tuple[str, int]] = []
+
+    def load(path: Path) -> object:
+        loads.append(path)
+        return tabular_frame()
+
+    def train(splits: object, **kwargs: object) -> MLPResult:
+        trained.append((splits.task, kwargs["epochs"]))
+        return MLPResult(splits.task, None, {"test_x": 1.0}, 1, 1, 10, [])
+
+    monkeypatch.setattr(flows, "load_data", load)
+    monkeypatch.setattr(flows, "train_mlp", train)
+    results = flows.tabular_training_flow(
+        data_path=tmp_path / "app.csv",
+        tasks=("binary", "regression"),
+        report_dir=tmp_path,
+        epochs=2,
+        track=False,
+    )
+    assert loads == [tmp_path / "app.csv"]
+    assert trained == [("binary", 2), ("regression", 2)]
+    assert set(results) == {"binary", "regression"}
+    assert results["binary"]["metrics"] == {"test_x": 1.0}
+
+
+def test_tabular_main_passes_the_flags(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[dict] = []
+    monkeypatch.setattr(flows, "tabular_training_flow", lambda **kw: calls.append(kw))
+    monkeypatch.setattr(
+        "sys.argv", ["cs-train-mlp", "--task", "multiclass", "--no-track"]
+    )
+    flows.tabular_main()
+    assert calls[0]["tasks"] == ("multiclass",)
+    assert calls[0]["track"] is False
+
+
+def test_tabular_flow_uses_the_configured_test_size(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sizes: list[float] = []
+    real_make_splits = flows.make_splits
+
+    def recording(task: str, frame: object, **kwargs: float) -> object:
+        sizes.append(kwargs["test_size"])
+        return real_make_splits(task, frame, **kwargs)
+
+    monkeypatch.setattr(
+        flows, "get_training_settings", lambda: TrainingSettings(test_size=0.3)
+    )
+    monkeypatch.setattr(flows, "load_data", lambda path: tabular_frame())
+    monkeypatch.setattr(flows, "make_splits", recording)
+    monkeypatch.setattr(
+        flows,
+        "train_mlp",
+        lambda splits, **kw: MLPResult(splits.task, None, {}, 1, 1, 1, []),
+    )
+    flows.tabular_training_flow(
+        data_path=tmp_path / "app.csv",
+        tasks=("binary",),
+        report_dir=tmp_path,
+        track=False,
+    )
+    assert sizes == [0.3]
