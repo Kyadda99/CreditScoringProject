@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import tomllib
+from contextlib import contextmanager
 from itertools import product
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from sklearn.model_selection import train_test_split
 
 from comparison import (
     ALL_VARIANTS,
+    CLASSICAL_REFERENCES,
     IMPUTATION_ENCODING_VARIANTS,
     LR_VARIANTS,
     TABLE_COLUMNS,
@@ -102,6 +104,31 @@ def test_transform_selection_variants_change_one_factor_from_production() -> Non
         ("boxcox", "significance"),
     }
     assert LR_VARIANTS == (*IMPUTATION_ENCODING_VARIANTS, *TRANSFORM_SELECTION_VARIANTS)
+
+
+def test_all_variants_include_the_classical_references() -> None:
+    names = {v.name for v in ALL_VARIANTS}
+    assert {
+        "knn__median__onehot",
+        "decision_tree__median__onehot",
+        "bagging__median__onehot",
+        "random_forest__median__onehot",
+    } <= names
+    assert {v.name for v in CLASSICAL_REFERENCES} <= names
+    assert ALL_VARIANTS[-1] == XGBOOST_REFERENCE
+
+
+def test_classical_references_use_the_production_preprocessing() -> None:
+    for variant in CLASSICAL_REFERENCES:
+        assert (variant.imputation, variant.encoding) == ("median", "onehot")
+        assert variant.name == f"{variant.model}__median__onehot"
+    arms = {v.model: v.arm for v in CLASSICAL_REFERENCES}
+    assert arms == {
+        "knn": "none",
+        "decision_tree": "class_weight",
+        "bagging": "class_weight",
+        "random_forest": "class_weight",
+    }
 
 
 def test_variant_names_are_unique() -> None:
@@ -241,9 +268,55 @@ def test_results_contain_the_protocol_metrics(data: _Data) -> None:
         "threshold",
         "expected_cost",
         "fit_seconds",
+        "predict_seconds",
         "n_columns",
     ):
         assert key in metrics
+
+
+def test_score_variants_runs_on_threads(
+    data: _Data, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bagging and kNN parallelise through joblib, whose processes die here."""
+    import comparison
+
+    entered: list[bool] = []
+    real = comparison.threaded
+
+    @contextmanager
+    def recording():  # noqa: ANN202
+        entered.append(True)
+        with real():
+            yield
+
+    monkeypatch.setattr(comparison, "threaded", recording)
+    _run(data, (_variant("lr__mean__onehot"),))
+    assert entered == [True]
+
+
+def test_comparison_table_has_timing_columns() -> None:
+    name = LR_VARIANTS[0].name
+    table = comparison_table(
+        {name: {"oof_pr_auc": 0.2, "fit_seconds": 3.0, "predict_seconds": 0.4}},
+        (LR_VARIANTS[0],),
+    )
+    assert {"fit_seconds", "predict_seconds"} <= set(table.columns)
+    assert table.loc[0, "predict_seconds"] == 0.4
+
+
+def test_protocol_scores_a_subsampled_knn_pipeline_after_smote(data: _Data) -> None:
+    """The kNN wrapper must work behind SMOTE and report its input width."""
+    X_train, y_train, X_test, y_test, groups = data
+    trainer = ModelTrainer(Preprocessor(groups, ENGINEERED_FEATURES), track=False)
+    pipeline = trainer.pipeline_for("knn", "resample", trainer.positive_ratio(y_train))
+    scored = PROTOCOL.fit_and_score(pipeline, X_train, y_train, X_test, y_test)
+    width = (
+        scored.pipeline.named_steps["preprocessor"]
+        .transform(scored.pipeline.named_steps["features"].transform(X_test))
+        .shape[1]
+    )
+    assert scored.metrics["n_columns"] == width
+    assert 0.0 <= scored.metrics["pr_auc"] <= 1.0
 
 
 def test_comparison_table_is_sorted_by_oof_pr_auc() -> None:
@@ -325,6 +398,18 @@ def test_merge_table_replaces_only_rescored_rows(tmp_path: Path) -> None:
     assert list(merged["variant"]) == [b, c, a]
     assert merged.set_index("variant").loc[b, "oof_pr_auc"] == 0.5
     assert list(merged.columns) == list(TABLE_COLUMNS)
+
+
+def test_merge_table_accepts_a_table_without_timing_columns(tmp_path: Path) -> None:
+    """Tables written before the timing columns existed still merge."""
+    a, b = (v.name for v in LR_VARIANTS[:2])
+    path = tmp_path / "table.csv"
+    _table({a: 0.1}).drop(columns=["fit_seconds", "predict_seconds"]).to_csv(
+        path, index=False
+    )
+    merged = merge_table(path, _table({b: 0.2}), known={a, b})
+    assert list(merged.columns) == list(TABLE_COLUMNS)
+    assert pd.isna(merged.set_index("variant").loc[a, "predict_seconds"])
 
 
 def test_merge_table_without_existing_file_returns_new(tmp_path: Path) -> None:

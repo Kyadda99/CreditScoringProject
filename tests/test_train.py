@@ -301,6 +301,8 @@ def test_comparison_table_is_sorted_by_pr_auc() -> None:
             "f1": 0.1,
             "threshold": 0.5,
             "expected_cost": 100.0,
+            "fit_seconds": 1.0,
+            "predict_seconds": 0.1,
         }
 
     table = ModelTrainer.comparison_table(
@@ -317,6 +319,8 @@ def test_comparison_table_is_sorted_by_pr_auc() -> None:
         "f1",
         "threshold",
         "expected_cost",
+        "fit_seconds",
+        "predict_seconds",
     ]
 
 

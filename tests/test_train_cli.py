@@ -19,6 +19,21 @@ def test_cli_defaults_come_from_training_settings() -> None:
     assert args.imbalance == "none"
 
 
+def test_cli_default_models_are_the_default_grid() -> None:
+    from strategies import DEFAULT_MODELS
+    from train import build_parser
+
+    args = build_parser(TrainingSettings()).parse_args([])
+    assert args.models == ",".join(DEFAULT_MODELS)
+
+
+def test_cli_accepts_an_opt_in_model() -> None:
+    from train import build_parser
+
+    args = build_parser(TrainingSettings()).parse_args(["--models", "knn,bagging"])
+    assert args.models == "knn,bagging"
+
+
 def test_champion_metadata_records_the_split_that_was_actually_used() -> None:
     """Metadata describes the run, so it must take values from the loader."""
     from data_loader import DataLoader
@@ -68,3 +83,19 @@ def test_cli_logs_info_even_after_prefect_configured_logging(
     train.cli()
     assert root.level == logging.INFO
     assert calls[0]["register_champion"] is False
+
+
+def test_cli_rejects_an_unknown_model_before_training(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import flows
+    import train
+
+    monkeypatch.setattr(
+        flows,
+        "training_pipeline",
+        lambda **_: pytest.fail("must refuse before training"),
+    )
+    monkeypatch.setattr("sys.argv", ["cs-train", "--models", "decision-tree"])
+    with pytest.raises(SystemExit):
+        train.cli()

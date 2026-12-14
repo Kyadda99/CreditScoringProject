@@ -3,6 +3,10 @@
 The two axes the comparison grid varies: estimator family and how the rare
 class is handled. Class weighting is expressed differently in scikit-learn and
 XGBoost, so each estimator family knows its own form rather than the caller.
+
+The registry lists every family; `DEFAULT_MODELS` is the subset a retrain
+runs. kNN, the single tree and bagging are selected explicitly
+(`--models` / `CS_MODELS`).
 """
 
 from __future__ import annotations
@@ -12,11 +16,17 @@ from dataclasses import dataclass
 
 from imblearn.over_sampling import SMOTE
 from sklearn.base import BaseEstimator
-from sklearn.ensemble import RandomForestClassifier
+from sklearn.ensemble import BaggingClassifier, RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.tree import DecisionTreeClassifier
 from xgboost import XGBClassifier
 
 from config import RANDOM_STATE
+from sampling import SubsampledClassifier
+
+KNN_MAX_ROWS = 50_000
+"""Rows kNN stores; every prediction compares the query with all of them."""
 
 
 class EstimatorStrategy(ABC):
@@ -124,6 +134,74 @@ class XGBoostStrategy(EstimatorStrategy):
 
 
 @dataclass(frozen=True)
+class KNNStrategy(EstimatorStrategy):
+    """k nearest neighbours, fitted on a stratified subsample.
+
+    kNN has no class weights: `class_weighted` is ignored, so its
+    `class_weight` arm builds the same model as `none`.
+    """
+
+    name: str = "knn"
+
+    def build(self, *, class_weighted: bool, scale_pos_weight: float) -> BaseEstimator:
+        """Create the subsampled kNN. See `EstimatorStrategy.build`."""
+        # k=51: with 8% positives a small k gives probabilities in steps of
+        # 1/k, too coarse to rank borderline applicants.
+        return SubsampledClassifier(
+            KNeighborsClassifier(n_neighbors=51, weights="distance", n_jobs=-1),
+            max_rows=KNN_MAX_ROWS,
+            random_state=RANDOM_STATE,
+        )
+
+
+@dataclass(frozen=True)
+class DecisionTreeStrategy(EstimatorStrategy):
+    """A single decision tree with bounded depth."""
+
+    name: str = "decision_tree"
+
+    def build(self, *, class_weighted: bool, scale_pos_weight: float) -> BaseEstimator:
+        """Create the decision tree. See `EstimatorStrategy.build`."""
+        # An unbounded tree grows until each leaf is pure and memorises the
+        # training rows.
+        return DecisionTreeClassifier(
+            max_depth=8,
+            min_samples_leaf=100,
+            random_state=RANDOM_STATE,
+            class_weight="balanced" if class_weighted else None,
+        )
+
+
+@dataclass(frozen=True)
+class BaggingStrategy(EstimatorStrategy):
+    """Bagged decision trees that see every column at every split.
+
+    Random forest adds a random subset of columns per split. The production
+    forest also limits depth and grows more trees, so the two strategies
+    differ in all three.
+    """
+
+    name: str = "bagging"
+
+    def build(self, *, class_weighted: bool, scale_pos_weight: float) -> BaseEstimator:
+        """Create the bagging ensemble. See `EstimatorStrategy.build`."""
+        # Leaf limit as in the random forest; no depth limit and fewer trees.
+        tree = DecisionTreeClassifier(
+            min_samples_leaf=20,
+            random_state=RANDOM_STATE,
+            class_weight="balanced" if class_weighted else None,
+        )
+        return BaggingClassifier(
+            tree,
+            n_estimators=50,
+            max_samples=1.0,
+            max_features=1.0,
+            n_jobs=-1,
+            random_state=RANDOM_STATE,
+        )
+
+
+@dataclass(frozen=True)
 class NoImbalanceHandling(ImbalanceStrategy):
     """No correction: the model sees the distribution as it is."""
 
@@ -166,9 +244,15 @@ ESTIMATOR_STRATEGIES: dict[str, EstimatorStrategy] = {
         LogisticRegressionStrategy(),
         RandomForestStrategy(),
         XGBoostStrategy(),
+        KNNStrategy(),
+        DecisionTreeStrategy(),
+        BaggingStrategy(),
     )
 }
 """Algorithm name -> strategy. A new algorithm adds an entry, not a branch."""
+
+DEFAULT_MODELS: tuple[str, ...] = ("logistic_regression", "random_forest", "xgboost")
+"""Algorithms a retrain runs when none are named."""
 
 IMBALANCE_STRATEGIES: dict[str, ImbalanceStrategy] = {
     s.name: s for s in (NoImbalanceHandling(), ClassWeighting(), Resampling())

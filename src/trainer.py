@@ -23,6 +23,7 @@ from evaluation import DEFAULT_THRESHOLD, choose_threshold, evaluate
 from preprocessor import Preprocessor
 from settings import TrainingSettings
 from strategies import (
+    DEFAULT_MODELS,
     ESTIMATOR_STRATEGIES,
     IMBALANCE_STRATEGIES,
     get_estimator_strategy,
@@ -32,7 +33,7 @@ from strategies import (
 logger = logging.getLogger(__name__)
 
 ALL_MODELS: tuple[str, ...] = tuple(ESTIMATOR_STRATEGIES)
-"""Grid algorithms, taken from the strategy registry to avoid a second list."""
+"""Every algorithm the grid accepts, taken from the strategy registry."""
 
 ALL_ARMS: tuple[str, ...] = tuple(IMBALANCE_STRATEGIES)
 """Imbalance arms, taken from the strategy registry."""
@@ -50,6 +51,8 @@ TABLE_COLUMNS: tuple[str, ...] = (
     "f1",
     "threshold",
     "expected_cost",
+    "fit_seconds",
+    "predict_seconds",
 )
 """Comparison table columns, in reporting order."""
 
@@ -118,7 +121,7 @@ class ModelTrainer:
     def __init__(
         self,
         preprocessor: Preprocessor,
-        models: tuple[str, ...] = ALL_MODELS,
+        models: tuple[str, ...] = DEFAULT_MODELS,
         arms: tuple[str, ...] = ALL_ARMS,
         cv_splits: int = CV_SPLITS,
         track: bool = True,
@@ -244,36 +247,41 @@ class ModelTrainer:
         logger.info("scale_pos_weight from the data: %.2f", ratio)
 
         results: dict[tuple[str, str], dict[str, float]] = {}
-        for arm in self.arms:
-            for name in self.models:
-                pipeline = self.pipeline_for(name, arm, ratio)
+        # Bagging and kNN parallelise through joblib; see `threaded`.
+        with threaded():
+            for arm in self.arms:
+                for name in self.models:
+                    pipeline = self.pipeline_for(name, arm, ratio)
 
-                logger.info("Training %s / %s ...", name, arm)
-                started = time.perf_counter()
-                pipeline.fit(X_train, y_train)
-                elapsed = time.perf_counter() - started
+                    logger.info("Training %s / %s ...", name, arm)
+                    started = time.perf_counter()
+                    pipeline.fit(X_train, y_train)
+                    elapsed = time.perf_counter() - started
 
-                y_proba = pipeline.predict_proba(X_test)[:, 1]
-                metrics = evaluate(
-                    y_test.to_numpy(), y_proba, threshold=DEFAULT_THRESHOLD
-                )
-                metrics["fit_seconds"] = float(elapsed)
-                results[(name, arm)] = metrics
+                    started = time.perf_counter()
+                    y_proba = pipeline.predict_proba(X_test)[:, 1]
+                    predict_seconds = time.perf_counter() - started
+                    metrics = evaluate(
+                        y_test.to_numpy(), y_proba, threshold=DEFAULT_THRESHOLD
+                    )
+                    metrics["fit_seconds"] = float(elapsed)
+                    metrics["predict_seconds"] = float(predict_seconds)
+                    results[(name, arm)] = metrics
 
-                if self.track:
-                    with mlflow.start_run(run_name=f"{name}__{arm}"):
-                        mlflow.log_params(self.run_params(name, arm, ratio))
-                        mlflow.log_metrics(metrics)
+                    if self.track:
+                        with mlflow.start_run(run_name=f"{name}__{arm}"):
+                            mlflow.log_params(self.run_params(name, arm, ratio))
+                            mlflow.log_metrics(metrics)
 
-                logger.info(
-                    "  %-20s %-13s PR-AUC=%.4f ROC-AUC=%.4f recall=%.4f (%.1fs)",
-                    name,
-                    arm,
-                    metrics["pr_auc"],
-                    metrics["roc_auc"],
-                    metrics["recall"],
-                    elapsed,
-                )
+                    logger.info(
+                        "  %-20s %-13s PR-AUC=%.4f ROC-AUC=%.4f recall=%.4f (%.1fs)",
+                        name,
+                        arm,
+                        metrics["pr_auc"],
+                        metrics["roc_auc"],
+                        metrics["recall"],
+                        elapsed,
+                    )
         return results
 
     @staticmethod
@@ -357,12 +365,18 @@ class ModelTrainer:
         logger.info(
             "Choosing threshold from OOF predictions (%d folds) ...", self.cv_splits
         )
-        threshold, oof_cost, _ = out_of_fold_threshold(
-            self.pipeline_for(model_name, arm, ratio),
-            X_train,
-            y_train,
-            stratified_folds(self.cv_splits),
-        )
+        # Bagging and kNN parallelise through joblib; see `threaded`.
+        with threaded():
+            threshold, oof_cost, _ = out_of_fold_threshold(
+                self.pipeline_for(model_name, arm, ratio),
+                X_train,
+                y_train,
+                stratified_folds(self.cv_splits),
+            )
+            # Fresh pipeline: the one from cross_val_predict was fitted per
+            # fold, while the champion trains on the whole training set.
+            pipeline = self.pipeline_for(model_name, arm, ratio)
+            pipeline.fit(X_train, y_train)
         logger.info(
             "OOF threshold: %.4f (cost %.0f). Analytic optimum for %.0f:1 is "
             "%.4f; the gap reflects calibration, not an error.",
@@ -372,10 +386,6 @@ class ModelTrainer:
             1.0 / (1.0 + COST_FN / COST_FP),
         )
 
-        # Fresh pipeline: the one from cross_val_predict was fitted per
-        # fold, while the champion trains on the whole training set.
-        pipeline = self.pipeline_for(model_name, arm, ratio)
-        pipeline.fit(X_train, y_train)
         y_proba = pipeline.predict_proba(X_test)[:, 1]
         metrics = evaluate(y_test.to_numpy(), y_proba, threshold=threshold)
         return pipeline, threshold, metrics

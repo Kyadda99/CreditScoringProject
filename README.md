@@ -95,9 +95,9 @@ costs 10x a false alarm).
 - **The threshold sets the operating point.** At its own threshold every model
   lands at recall 0.63-0.70 and precision 0.17-0.18. Scored at 0.5, the same
   XGBoost catches 3% of defaulters.
-- Three algorithms x three imbalance strategies were compared. SMOTE lost to
-  class weights on every algorithm. Class weights moved the operating point,
-  not the ranking.
+- The default grid compares three algorithms x three imbalance strategies.
+  SMOTE lost to class weights on every algorithm. Class weights moved the
+  operating point, not the ranking.
 - Nine engineered features (debt-to-income, credit term, bureau inquiry total,
   external-score mean and others) are computed inside the pipeline, so the API
   accepts raw columns.
@@ -138,6 +138,43 @@ preprocessing run with a Box-Cox / Yeo-Johnson transform.
 
 `uv run cs-regress` and `uv run cs-cv-compare` log the tables and figures to
 the MLflow experiment `credit-scoring-ml-outcomes`.
+
+### More classical models
+
+kNN, a single decision tree and bagging are registered strategies next to
+the three above. A retrain runs only LR, random forest and XGBoost; the
+others are selected explicitly, e.g.
+`uv run cs-train --models knn,decision_tree,bagging --no-register`.
+
+| Model | OOF PR-AUC | Test PR-AUC | Expected cost | Fit (s) | Predict (s) |
+|---|---|---|---|---|---|
+| Bagging, 50 full-feature trees, no depth limit | 0.2258 | 0.2372 | 33,151 | 117 | 2.26 |
+| Random forest, 200 trees, depth 12 | 0.2251 | 0.2337 | 33,098 | 30 | 0.62 |
+| Decision tree, depth 8 | 0.1989 | 0.2053 | 34,661 | 12 | 0.33 |
+
+Same split, folds and per-model threshold as the main results table; times
+from `classical_tree_comparison.csv` (they vary by run, the ratios hold).
+kNN (k = 51, 50k stored rows) scores 0.1868 OOF PR-AUC under the same
+protocol and is the only model slower to predict (7 s) than to fit (3 s).
+
+- One tree loses about 0.03 PR-AUC to either ensemble. Bagging and the
+  forest tie on quality, but the forest, whose trees stop at depth 12 and
+  sample columns at each split, fits four times faster and predicts 3.7
+  times faster.
+- Validation curves (25% stratified subsample, five folds): forest depth
+  beyond 12 keeps raising the training score (0.44 to 0.60) while the
+  validation score stays at 0.22, and bagging gains 0.004 from 50 to 100
+  trees for twice the fit time. Using all cores (8 physical) fits the forest
+  pipeline 4.3x faster than one.
+- The tree search picks gini, depth 8, leaf size 100; unlimited depth is the
+  worst setting. The kNN search prefers distance weighting and very large k
+  (best 801, the largest tried and still rising slowly): with 8% defaulters
+  a small neighbourhood gives probabilities too coarse to rank.
+
+`uv run cs-classical` writes the searches, curves, timings and the tree
+table to `models/reports/` and the MLflow experiment
+`credit-scoring-ml-outcomes`; `cs-final-compare` scores the four reference
+rows with every other model.
 
 ## Architecture
 
@@ -193,11 +230,12 @@ keys.
 ```bash
 uv run cs-train       # Prefect flow: 3x3 model grid, champion, threshold, gate, registry
 uv run cs-tune        # optional: Optuna search for the champion family (--no-promote: search only)
-uv run cs-compare     # optional: LR variants vs XGBoost, each at its own out-of-fold threshold
+uv run cs-compare     # optional: LR variants and other families vs XGBoost, each at its own out-of-fold threshold
 uv run cs-tune-lr     # optional: LR grid, random and Optuna search, coefficients and odds ratios
-uv run cs-final-compare  # optional: every LR variant vs tuned XGBoost, curves, importance
+uv run cs-final-compare  # optional: every model vs tuned XGBoost, curves, importance
 uv run cs-regress     # optional: linear, Ridge and Lasso regression of the loan annuity
 uv run cs-cv-compare  # optional: KFold vs StratifiedKFold on the production LR
+uv run cs-classical   # optional: kNN and tree searches, tree vs bagging vs forest, validation curves
 uv run cs-export      # registry @production -> models/pipeline.joblib
 uv run cs-serve       # http://localhost:8080
 ```

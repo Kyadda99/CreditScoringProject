@@ -1,4 +1,4 @@
-"""Final model comparison: every LR variant against tuned XGBoost.
+"""Final model comparison: LR variants and other families against tuned XGBoost.
 
 All rows go through `comparison.ComparisonProtocol`: the same split, the same
 five folds, and each model at its own out-of-fold threshold. The tuned rows
@@ -24,6 +24,7 @@ from sklearn.inspection import permutation_importance
 from sklearn.pipeline import Pipeline
 
 from comparison import (
+    ALL_VARIANTS,
     COMPARISON_EXPERIMENT_NAME,
     LR_VARIANTS,
     XGBOOST_REFERENCE,
@@ -143,14 +144,14 @@ def final_variants(report_dir: Path = REPORT_DIR) -> tuple[Variant, ...]:
         report_dir: Folder holding `lr_search.csv` and the tuned XGBoost JSON.
 
     Returns:
-        The LR variants, the tuned LR, the stacked LR, untuned XGBoost, the
-        served XGBoost and the tuned XGBoost, in that order.
+        `comparison.ALL_VARIANTS` (LR variants, other families, untuned
+        XGBoost), then the tuned LR, the stacked LR, the served XGBoost and
+        the tuned XGBoost, in that order.
     """
     return (
-        *LR_VARIANTS,
+        *ALL_VARIANTS,
         tuned_lr_variant(report_dir / SEARCH_FILE),
         stacked_lr_variant(report_dir / SEARCH_FILE),
-        XGBOOST_REFERENCE,
         SERVED_XGBOOST,
         tuned_xgboost_variant(report_dir / PARAMS_FILE),
     )

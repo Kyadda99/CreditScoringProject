@@ -41,9 +41,9 @@ from config import (
 )
 from data_loader import DataLoader
 from report_plots import plot_optuna
+from sampling import subsample
 from settings import get_training_settings
 from trainer import CV_SPLITS, ModelTrainer, stratified_folds, threaded
-from tune import subsample
 
 logger = logging.getLogger(__name__)
 

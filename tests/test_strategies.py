@@ -7,8 +7,10 @@ from imblearn.over_sampling import SMOTE
 
 from config import RANDOM_STATE
 from strategies import (
+    DEFAULT_MODELS,
     ESTIMATOR_STRATEGIES,
     IMBALANCE_STRATEGIES,
+    KNN_MAX_ROWS,
     get_estimator_strategy,
     get_imbalance_strategy,
 )
@@ -19,6 +21,9 @@ def test_registries_cover_the_documented_names() -> None:
         "logistic_regression",
         "random_forest",
         "xgboost",
+        "knn",
+        "decision_tree",
+        "bagging",
     }
     assert set(IMBALANCE_STRATEGIES) == {"none", "class_weight", "resample"}
 
@@ -38,6 +43,8 @@ def test_class_weight_arm_sets_estimator_specific_parameter() -> None:
     assert weighted["logistic_regression"].class_weight == "balanced"
     assert weighted["random_forest"].class_weight == "balanced"
     assert weighted["xgboost"].scale_pos_weight == pytest.approx(11.39)
+    assert weighted["decision_tree"].class_weight == "balanced"
+    assert weighted["bagging"].estimator.class_weight == "balanced"
 
     plain = {
         name: s.build(class_weighted=False, scale_pos_weight=11.39)
@@ -46,6 +53,16 @@ def test_class_weight_arm_sets_estimator_specific_parameter() -> None:
     assert plain["logistic_regression"].class_weight is None
     assert plain["random_forest"].class_weight is None
     assert plain["xgboost"].scale_pos_weight == pytest.approx(1.0)
+    assert plain["decision_tree"].class_weight is None
+    assert plain["bagging"].estimator.class_weight is None
+
+
+def test_knn_ignores_class_weighting() -> None:
+    """Without class weights in kNN, both arms build the same model."""
+    knn = get_estimator_strategy("knn")
+    weighted = knn.build(class_weighted=True, scale_pos_weight=11.39)
+    plain = knn.build(class_weighted=False, scale_pos_weight=11.39)
+    assert repr(weighted.get_params()) == repr(plain.get_params())
 
 
 def test_only_the_resample_arm_produces_a_sampler() -> None:
@@ -105,9 +122,13 @@ def test_every_family_is_seeded() -> None:
 
 
 def test_each_family_builds_its_own_estimator_type() -> None:
-    from sklearn.ensemble import RandomForestClassifier
+    from sklearn.ensemble import BaggingClassifier, RandomForestClassifier
     from sklearn.linear_model import LogisticRegression
+    from sklearn.neighbors import KNeighborsClassifier
+    from sklearn.tree import DecisionTreeClassifier
     from xgboost import XGBClassifier
+
+    from sampling import SubsampledClassifier
 
     build = {
         name: strategy.build(class_weighted=False, scale_pos_weight=1.0)
@@ -116,6 +137,11 @@ def test_each_family_builds_its_own_estimator_type() -> None:
     assert isinstance(build["logistic_regression"], LogisticRegression)
     assert isinstance(build["random_forest"], RandomForestClassifier)
     assert isinstance(build["xgboost"], XGBClassifier)
+    assert isinstance(build["decision_tree"], DecisionTreeClassifier)
+    assert isinstance(build["bagging"], BaggingClassifier)
+    assert isinstance(build["bagging"].estimator, DecisionTreeClassifier)
+    assert isinstance(build["knn"], SubsampledClassifier)
+    assert isinstance(build["knn"].estimator, KNeighborsClassifier)
 
 
 def test_registry_order_is_the_grid_order() -> None:
@@ -124,6 +150,9 @@ def test_registry_order_is_the_grid_order() -> None:
         "logistic_regression",
         "random_forest",
         "xgboost",
+        "knn",
+        "decision_tree",
+        "bagging",
     ]
     assert list(IMBALANCE_STRATEGIES) == ["none", "class_weight", "resample"]
 
@@ -131,3 +160,34 @@ def test_registry_order_is_the_grid_order() -> None:
 def test_samplers_are_fresh_instances() -> None:
     strategy = get_imbalance_strategy("resample")
     assert strategy.make_sampler() is not strategy.make_sampler()
+
+
+def test_default_models_are_the_production_three() -> None:
+    """The extra families are opt-in; retraining runs only these."""
+    assert DEFAULT_MODELS == ("logistic_regression", "random_forest", "xgboost")
+    assert set(DEFAULT_MODELS) <= set(ESTIMATOR_STRATEGIES)
+
+
+def test_new_family_parameters_are_pinned() -> None:
+    knn = get_estimator_strategy("knn").build(
+        class_weighted=False, scale_pos_weight=1.0
+    )
+    assert knn.max_rows == KNN_MAX_ROWS == 50_000
+    assert (knn.estimator.n_neighbors, knn.estimator.weights) == (51, "distance")
+
+    tree = get_estimator_strategy("decision_tree").build(
+        class_weighted=False, scale_pos_weight=1.0
+    )
+    assert (tree.max_depth, tree.min_samples_leaf) == (8, 100)
+
+    bagging = get_estimator_strategy("bagging").build(
+        class_weighted=False, scale_pos_weight=1.0
+    )
+    assert (bagging.n_estimators, bagging.max_samples, bagging.max_features) == (
+        50,
+        1.0,
+        1.0,
+    )
+    assert bagging.estimator.min_samples_leaf == 20
+    assert bagging.estimator.max_features is None
+    assert bagging.estimator.random_state == RANDOM_STATE

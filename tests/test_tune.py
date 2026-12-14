@@ -49,29 +49,6 @@ def _groups() -> FeatureGroups:
     )
 
 
-def test_subsample_keeps_the_class_ratio() -> None:
-    """The subsample must be stratified, or tuning sees a different problem.
-
-    At 8% positives a random subsample can shift the base rate enough that the
-    optimisation targets a different distribution from the one later trained.
-    """
-    from tune import subsample
-
-    frame, target = _frame(1000)
-    X, y = subsample(frame, target, fraction=0.25, seed=42)
-    assert len(X) == len(y) == 250
-    assert abs(y.mean() - target.mean()) < 0.02
-
-
-def test_subsample_returns_everything_when_fraction_is_one() -> None:
-    from tune import subsample
-
-    frame, target = _frame(100)
-    X, y = subsample(frame, target, fraction=1.0, seed=42)
-    assert len(X) == 100
-    assert X is frame
-
-
 def test_objective_returns_a_float_in_unit_range() -> None:
     from tune import build_objective
 

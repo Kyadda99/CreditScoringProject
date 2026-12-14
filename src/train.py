@@ -17,6 +17,7 @@ from pathlib import Path
 
 import mlflow
 import sklearn
+from pydantic import ValidationError
 from sklearn.pipeline import Pipeline
 
 from api import FEATURE_SCHEMA_PATH as _API_FEATURE_SCHEMA_PATH
@@ -248,18 +249,22 @@ def cli() -> None:
     from flows import training_pipeline
 
     settings = get_training_settings()
-    args = build_parser(settings).parse_args()
+    parser = build_parser(settings)
+    args = parser.parse_args()
 
-    training_pipeline(
-        register_champion=not args.no_register,
-        settings=settings.model_copy(
-            update={
+    # model_validate, not model_copy: a copy skips the name validators.
+    try:
+        run_settings = TrainingSettings.model_validate(
+            {
+                **settings.model_dump(),
                 "engineered": args.engineered,
                 "models": tuple(args.models.split(",")),
                 "arms": tuple(args.imbalance.split(",")),
             }
-        ),
-    )
+        )
+    except ValidationError as error:
+        parser.error(str(error))
+    training_pipeline(register_champion=not args.no_register, settings=run_settings)
 
 
 if __name__ == "__main__":

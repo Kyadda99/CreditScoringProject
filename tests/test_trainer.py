@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 import pandas as pd
 import pytest
 
@@ -20,6 +22,8 @@ _METRIC_KEYS = (
     "f1",
     "threshold",
     "expected_cost",
+    "fit_seconds",
+    "predict_seconds",
 )
 
 
@@ -64,6 +68,72 @@ def test_run_grid_returns_one_entry_per_cell(trainer_and_data: _Fixture) -> None
         assert {"roc_auc", "pr_auc", "recall", "threshold"} <= set(metrics)
 
 
+def test_run_grid_records_fit_and_predict_seconds(
+    trainer_and_data: _Fixture,
+) -> None:
+    trainer, X_train, y_train, X_test, y_test = trainer_and_data
+    results = trainer.run_grid(X_train, y_train, X_test, y_test)
+    for metrics in results.values():
+        assert metrics["fit_seconds"] >= 0.0
+        assert metrics["predict_seconds"] >= 0.0
+
+
+def test_run_grid_runs_on_threads(
+    trainer_and_data: _Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bagging and kNN parallelise through joblib, whose processes die here."""
+    import trainer as trainer_module
+
+    entered: list[bool] = []
+
+    @contextmanager
+    def recording():  # noqa: ANN202
+        entered.append(True)
+        yield
+
+    monkeypatch.setattr(trainer_module, "threaded", recording)
+    trainer, X_train, y_train, X_test, y_test = trainer_and_data
+    trainer.run_grid(X_train, y_train, X_test, y_test)
+    assert entered == [True]
+
+
+def test_fit_champion_runs_on_threads(
+    trainer_and_data: _Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A bagging or kNN champion must not start joblib worker processes."""
+    import trainer as trainer_module
+
+    entered: list[bool] = []
+    real = trainer_module.threaded
+
+    @contextmanager
+    def recording():  # noqa: ANN202
+        entered.append(True)
+        with real():
+            yield
+
+    monkeypatch.setattr(trainer_module, "threaded", recording)
+    trainer, X_train, y_train, X_test, y_test = trainer_and_data
+    trainer.fit_champion(
+        X_train, y_train, X_test, y_test, "logistic_regression", "none"
+    )
+    assert entered == [True]
+
+
+def test_comparison_table_has_timing_columns(trainer_and_data: _Fixture) -> None:
+    trainer = trainer_and_data[0]
+    results = {
+        ("a", "none"): {
+            **{c: 0.1 for c in _METRIC_KEYS},
+            "fit_seconds": 2.0,
+            "predict_seconds": 0.5,
+        }
+    }
+    table = trainer.comparison_table(results)
+    assert list(table.columns[-2:]) == ["fit_seconds", "predict_seconds"]
+    assert table.loc[0, "predict_seconds"] == 0.5
+
+
 def test_comparison_table_is_sorted_by_pr_auc(trainer_and_data: _Fixture) -> None:
     trainer = trainer_and_data[0]
     results = {
@@ -95,13 +165,24 @@ def test_fit_champion_threshold_comes_from_out_of_fold_predictions(
     assert hasattr(pipeline, "predict_proba")
 
 
-def test_grid_lists_are_derived_from_the_strategy_registries() -> None:
-    """One source of truth: a new strategy must enter the grid by itself."""
+def test_accepted_names_are_derived_from_the_strategy_registries() -> None:
+    """A new strategy is accepted by `--models` / `CS_MODELS` by itself.
+
+    The default grid is `strategies.DEFAULT_MODELS`, a subset.
+    """
     from strategies import ESTIMATOR_STRATEGIES, IMBALANCE_STRATEGIES
     from trainer import ALL_ARMS, ALL_MODELS
 
     assert ALL_MODELS == tuple(ESTIMATOR_STRATEGIES)
     assert ALL_ARMS == tuple(IMBALANCE_STRATEGIES)
+
+
+def test_default_trainer_runs_only_the_default_models() -> None:
+    from strategies import DEFAULT_MODELS
+
+    frame, _ = synthetic_frame(rows=20)
+    trainer = ModelTrainer(Preprocessor(split_feature_groups(frame)))
+    assert trainer.models == DEFAULT_MODELS
 
 
 def test_from_settings_maps_every_field() -> None:

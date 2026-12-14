@@ -35,7 +35,13 @@ from evaluation import evaluate
 from preprocessing import ENCODINGS, IMPUTATIONS
 from preprocessor import Preprocessor
 from settings import get_training_settings
-from trainer import CV_SPLITS, ModelTrainer, out_of_fold_threshold, stratified_folds
+from trainer import (
+    CV_SPLITS,
+    ModelTrainer,
+    out_of_fold_threshold,
+    stratified_folds,
+    threaded,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +60,8 @@ METRIC_COLUMNS: tuple[str, ...] = (
     "threshold",
     "expected_cost",
     "n_columns",
+    "fit_seconds",
+    "predict_seconds",
 )
 
 TABLE_COLUMNS: tuple[str, ...] = (
@@ -141,7 +149,20 @@ XGBOOST_REFERENCE = Variant(
     "xgboost__median__onehot", "xgboost", "class_weight", "median", "onehot"
 )
 
-ALL_VARIANTS: tuple[Variant, ...] = (*LR_VARIANTS, XGBOOST_REFERENCE)
+CLASSICAL_REFERENCES: tuple[Variant, ...] = (
+    Variant("knn__median__onehot", "knn", "none", "median", "onehot"),
+    *(
+        Variant(f"{model}__median__onehot", model, "class_weight", "median", "onehot")
+        for model in ("decision_tree", "bagging", "random_forest")
+    ),
+)
+"""Other families on the production preprocessing; kNN has no class weights."""
+
+ALL_VARIANTS: tuple[Variant, ...] = (
+    *LR_VARIANTS,
+    *CLASSICAL_REFERENCES,
+    XGBOOST_REFERENCE,
+)
 
 
 def build_variant_pipeline(
@@ -242,8 +263,9 @@ class ComparisonProtocol:
 
         Returns:
             Test metrics at the out-of-fold threshold, plus `oof_roc_auc`,
-            `oof_pr_auc`, `oof_cost`, `fit_seconds` and `n_columns` (the
-            model's input width, after any selection step).
+            `oof_pr_auc`, `oof_cost`, `fit_seconds`, `predict_seconds` (on
+            the test set) and `n_columns` (the model's input width, after any
+            selection step).
         """
         threshold, oof_cost, oof_proba = out_of_fold_threshold(
             pipeline, X_train, y_train, self.folds()
@@ -253,7 +275,9 @@ class ComparisonProtocol:
         fitted.fit(X_train, y_train)
         elapsed = time.perf_counter() - started
 
+        started = time.perf_counter()
         test_proba = fitted.predict_proba(X_test)[:, 1]
+        predict_seconds = time.perf_counter() - started
         metrics = evaluate(y_test.to_numpy(), test_proba, threshold=threshold)
         metrics.update(
             {
@@ -261,6 +285,7 @@ class ComparisonProtocol:
                 "oof_pr_auc": float(average_precision_score(y_train, oof_proba)),
                 "oof_cost": float(oof_cost),
                 "fit_seconds": float(elapsed),
+                "predict_seconds": float(predict_seconds),
                 "n_columns": float(fitted.named_steps["model"].n_features_in_),
             }
         )
@@ -302,7 +327,9 @@ def score_variants(
     for variant in variants:
         logger.info("Scoring %s ...", variant.name)
         pipeline = build_variant_pipeline(variant, groups, features, ratio)
-        scored = protocol.fit_and_score(pipeline, X_train, y_train, X_test, y_test)
+        # Bagging and kNN parallelise through joblib; see `trainer.threaded`.
+        with threaded():
+            scored = protocol.fit_and_score(pipeline, X_train, y_train, X_test, y_test)
         results[variant.name] = scored
         metrics = scored.metrics
         logger.info(

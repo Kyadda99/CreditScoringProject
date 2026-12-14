@@ -29,9 +29,9 @@ from config import (
 from data_loader import DataLoader
 from lr_search import PRODUCTION_BASE
 from report_plots import plot_fold_spread
+from sampling import subsample
 from settings import get_training_settings
 from trainer import ModelTrainer
-from tune import subsample
 
 logger = logging.getLogger(__name__)
 

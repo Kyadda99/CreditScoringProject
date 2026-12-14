@@ -21,6 +21,35 @@ def test_training_settings_have_defaults_for_every_field() -> None:
     assert settings.track is True
 
 
+def test_default_training_models_exclude_the_opt_in_families() -> None:
+    from strategies import DEFAULT_MODELS
+
+    assert TrainingSettings().models == DEFAULT_MODELS
+
+
+def test_unknown_model_names_are_rejected_before_any_data_loads() -> None:
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match="decision-tree"):
+        TrainingSettings(models=("decision-tree",))
+    with pytest.raises(ValidationError, match="undersample"):
+        TrainingSettings(arms=("undersample",))
+
+
+def test_every_registered_model_is_accepted() -> None:
+    from strategies import ESTIMATOR_STRATEGIES
+
+    names = tuple(ESTIMATOR_STRATEGIES)
+    assert TrainingSettings(models=names).models == names
+
+
+def test_opt_in_models_come_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CS_MODELS", '["knn", "bagging"]')
+    assert TrainingSettings().models == ("knn", "bagging")
+
+
 def test_training_settings_read_the_environment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

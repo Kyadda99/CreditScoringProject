@@ -30,11 +30,7 @@ import mlflow
 import optuna
 import pandas as pd
 from optuna.integration.mlflow import MLflowCallback
-from sklearn.model_selection import (
-    StratifiedKFold,
-    cross_val_score,
-    train_test_split,
-)
+from sklearn.model_selection import StratifiedKFold, cross_val_score
 
 from artifact import DEFAULT_ARTIFACT_PATH, save_bundle
 from config import (
@@ -58,6 +54,7 @@ from registry import (
     register,
 )
 from report_plots import plot_optuna
+from sampling import subsample
 from settings import get_training_settings
 from strategies import get_estimator_strategy, get_imbalance_strategy
 from train import write_feature_schema
@@ -90,32 +87,6 @@ STORAGE_FILE = "optuna/xgboost.db"
 """SQLite study of the search-only run, relative to the report folder."""
 
 DEFAULT_PARAMS_PATH: Path = REPORT_DIR / PARAMS_FILE
-
-
-def subsample(
-    X: pd.DataFrame, y: pd.Series, fraction: float, seed: int = RANDOM_STATE
-) -> tuple[pd.DataFrame, pd.Series]:
-    """Return a stratified subsample of the training set.
-
-    Stratification is required: at 8% positives a random subsample can shift
-    the base rate enough that tuning optimises a different problem from the
-    one later trained.
-
-    Args:
-        X: Features.
-        y: Labels.
-        fraction: Fraction to keep; `>= 1.0` returns everything uncopied.
-        seed: Sampling seed.
-
-    Returns:
-        `(X_subsample, y_subsample)`.
-    """
-    if fraction >= 1.0:
-        return X, y
-    X_sub, _, y_sub, _ = train_test_split(
-        X, y, train_size=fraction, stratify=y, random_state=seed
-    )
-    return X_sub, y_sub
 
 
 def build_objective(

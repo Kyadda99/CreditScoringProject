@@ -14,10 +14,10 @@ import report_plots
 from config import RANDOM_STATE
 from report_plots import (
     param_importances,
-    plot_alpha_curve,
     plot_fold_spread,
     plot_importance,
     plot_optuna,
+    plot_param_curve,
     plot_residuals,
     plot_roc_pr,
 )
@@ -148,16 +148,70 @@ def test_plot_residuals_samples_the_same_rows_for_every_model() -> None:
     report_plots._pyplot().close(fig)
 
 
-def test_plot_alpha_curve_writes_a_png(tmp_path: Path) -> None:
+def test_plot_param_curve_writes_a_png(tmp_path: Path) -> None:
     search = pd.DataFrame(
         {"alpha": [0.1, 1.0, 10.0], "cv_rmse": [3.0, 2.0, 2.5], "cv_rmse_std": 0.1}
     )
-    path = plot_alpha_curve(
+    path = plot_param_curve(
         {"ridge": search, "lasso": search},
-        {"ridge": 1.0, "lasso": 1.0},
         tmp_path / "alpha.png",
+        param="alpha",
+        metric="cv_rmse",
+        label="CV RMSE",
+        best={"ridge": 1.0, "lasso": 1.0},
     )
     assert _is_png(path)
+
+
+def _curve() -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "max_depth": [2, 4, 8],
+            "cv_pr_auc": [0.15, 0.2, 0.18],
+            "cv_pr_auc_std": 0.01,
+            "train_pr_auc": [0.16, 0.25, 0.4],
+        }
+    )
+
+
+def test_plot_param_curve_draws_train_and_validation_lines() -> None:
+    fig = report_plots._param_figure(
+        {"random_forest": _curve()},
+        param="max_depth",
+        metric="cv_pr_auc",
+        label="PR-AUC",
+        best=None,
+        log_x=False,
+        train_metric="train_pr_auc",
+    )
+    ax = fig.axes[0]
+    assert ax.get_xscale() == "linear"
+    assert ax.get_xlabel() == "max_depth"
+    assert ax.get_ylabel() == "PR-AUC"
+    train = [line for line in ax.get_lines() if line.get_label() == "train"]
+    assert len(train) == 1
+    np.testing.assert_allclose(train[0].get_ydata(), [0.16, 0.25, 0.4])
+    assert not [line for line in ax.get_lines() if line.get_label() == "chosen"]
+    report_plots._pyplot().close(fig)
+
+
+def test_plot_param_curve_marks_the_chosen_value_on_a_log_axis() -> None:
+    fig = report_plots._param_figure(
+        {"a": _curve(), "b": _curve()},
+        param="max_depth",
+        metric="cv_pr_auc",
+        label="PR-AUC",
+        best={"a": 4, "b": 8},
+        log_x=True,
+        train_metric=None,
+    )
+    assert len(fig.axes) == 2
+    for ax, chosen in zip(fig.axes, (4, 8), strict=True):
+        assert ax.get_xscale() == "log"
+        lines = [line for line in ax.get_lines() if line.get_label() == "chosen"]
+        assert lines[0].get_xdata()[0] == chosen
+        assert not [line for line in ax.get_lines() if line.get_label() == "train"]
+    report_plots._pyplot().close(fig)
 
 
 def test_plot_fold_spread_writes_a_png(tmp_path: Path) -> None:

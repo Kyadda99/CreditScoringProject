@@ -16,6 +16,7 @@ from comparison import (
     XGBOOST_REFERENCE,
     ComparisonProtocol,
     ScoredModel,
+    Variant,
     build_variant_pipeline,
 )
 from config import (
@@ -106,7 +107,7 @@ def test_tuned_xgboost_variant_carries_the_json_params_and_arm(
     assert (variant.imputation, variant.encoding) == ("median", "onehot")
 
 
-def test_final_variants_contain_every_lr_variant_and_three_xgboost_rows(
+def test_final_variants_start_with_all_variants_and_hold_three_xgboost_rows(
     tmp_path: Path,
 ) -> None:
     _write_searches(
@@ -117,6 +118,7 @@ def test_final_variants_contain_every_lr_variant_and_three_xgboost_rows(
     variants = final_variants(tmp_path)
     names = [v.name for v in variants]
     assert len(names) == len(set(names))
+    assert names[: len(ALL_VARIANTS)] == [v.name for v in ALL_VARIANTS]
     assert names[: len(LR_VARIANTS)] == [v.name for v in LR_VARIANTS]
     assert "lr__median__onehot__tuned" in names
     assert STACKED_LR_NAME in names
@@ -126,6 +128,22 @@ def test_final_variants_contain_every_lr_variant_and_three_xgboost_rows(
         "xgboost__median__onehot__tuned",
     ]
     assert set(CURVE_VARIANTS) <= set(names)
+
+
+def test_final_variants_build_on_all_variants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reference row added to `ALL_VARIANTS` reaches the final table."""
+    import final_comparison
+
+    _write_searches(
+        tmp_path / "lr_search.csv",
+        _search("grid", 0.2, {"C": 0.1, "l1_ratio": 1.0, "class_weight": None}),
+    )
+    _write_xgb_params(tmp_path)
+    extra = Variant("extra__median__onehot", "knn", "none", "median", "onehot")
+    monkeypatch.setattr(final_comparison, "ALL_VARIANTS", (*ALL_VARIANTS, extra))
+    assert extra.name in [v.name for v in final_variants(tmp_path)]
 
 
 def test_served_variant_matches_the_served_bundle_config() -> None:

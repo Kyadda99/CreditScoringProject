@@ -5,10 +5,11 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from config import DATA_PATH
-from strategies import ESTIMATOR_STRATEGIES, IMBALANCE_STRATEGIES
+from strategies import DEFAULT_MODELS, ESTIMATOR_STRATEGIES, IMBALANCE_STRATEGIES
 
 
 class TrainingSettings(BaseSettings):
@@ -18,8 +19,9 @@ class TrainingSettings(BaseSettings):
         data_path: Path to the training set.
         test_size: Test set fraction.
         cv_splits: Number of folds used to choose the threshold.
-        models: Algorithms in the grid.
-        arms: Imbalance arms in the grid.
+        models: Algorithms in the grid; names outside the strategy registry
+            are rejected here, before any data is loaded.
+        arms: Imbalance arms in the grid; validated the same way.
         engineered: Whether to compute derived features.
         track: Whether to record runs in MLflow.
     """
@@ -29,10 +31,28 @@ class TrainingSettings(BaseSettings):
     data_path: Path = DATA_PATH
     test_size: float = 0.2
     cv_splits: int = 5
-    models: tuple[str, ...] = tuple(ESTIMATOR_STRATEGIES)
+    models: tuple[str, ...] = DEFAULT_MODELS
     arms: tuple[str, ...] = tuple(IMBALANCE_STRATEGIES)
     engineered: bool = True
     track: bool = True
+
+    @field_validator("models")
+    @classmethod
+    def _known_models(cls, names: tuple[str, ...]) -> tuple[str, ...]:
+        return _known(names, ESTIMATOR_STRATEGIES, "model")
+
+    @field_validator("arms")
+    @classmethod
+    def _known_arms(cls, names: tuple[str, ...]) -> tuple[str, ...]:
+        return _known(names, IMBALANCE_STRATEGIES, "imbalance arm")
+
+
+def _known(names: tuple[str, ...], registry: dict, kind: str) -> tuple[str, ...]:
+    unknown = [name for name in names if name not in registry]
+    if unknown:
+        allowed = ", ".join(registry)
+        raise ValueError(f"Unknown {kind}: {', '.join(unknown)}. Allowed: {allowed}.")
+    return names
 
 
 @lru_cache

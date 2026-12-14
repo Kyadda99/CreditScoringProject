@@ -250,32 +250,77 @@ def plot_residuals(
     return _save(_residual_figure(y_true, predictions, sample), path)
 
 
-def plot_alpha_curve(
-    searches: Mapping[str, pd.DataFrame], best: Mapping[str, float], path: Path
+def _param_figure(
+    curves: Mapping[str, pd.DataFrame],
+    *,
+    param: str,
+    metric: str,
+    label: str,
+    best: Mapping[str, float] | None,
+    log_x: bool,
+    train_metric: str | None,
+) -> Figure:
+    plt = _pyplot()
+    fig, axes = plt.subplots(1, len(curves), figsize=(5.5 * len(curves), 4))
+    for ax, (name, table) in zip(np.atleast_1d(axes), curves.items(), strict=True):
+        ax.errorbar(
+            table[param],
+            table[metric],
+            yerr=table[f"{metric}_std"],
+            marker="o",
+            label="validation",
+        )
+        if train_metric is not None:
+            ax.plot(table[param], table[train_metric], "--", marker=".", label="train")
+        if best is not None:
+            ax.axvline(best[name], color="C3", ls="--", lw=1, label="chosen")
+        if log_x:
+            ax.set_xscale("log")
+        ax.set_xlabel(param)
+        ax.set_ylabel(label)
+        ax.set_title(name)
+        ax.grid(alpha=0.3)
+        ax.legend(fontsize=8)
+    return fig
+
+
+def plot_param_curve(
+    curves: Mapping[str, pd.DataFrame],
+    path: Path,
+    *,
+    param: str,
+    metric: str,
+    label: str,
+    best: Mapping[str, float] | None = None,
+    log_x: bool = True,
+    train_metric: str | None = None,
 ) -> Path:
-    """Plot cross-validated RMSE against the regularisation strength.
+    """Plot a cross-validated score against one hyperparameter, one panel each.
 
     Args:
-        searches: `{model: table}` with columns `alpha, cv_rmse, cv_rmse_std`.
-        best: `{model: chosen alpha}`, marked on each panel.
+        curves: `{panel title: table}`; each table has the columns `param`,
+            `metric`, `f"{metric}_std"` and, when given, `train_metric`.
         path: PNG to write; parent directories are created.
+        param: Column on the x axis, also its label.
+        metric: Cross-validated score, drawn with its standard deviation.
+        label: Y axis label.
+        best: `{panel title: chosen value}`, marked on each panel.
+        log_x: Logarithmic x axis.
+        train_metric: Training score column, drawn dashed; the gap to the
+            validation score shows overfitting.
 
     Returns:
         `path`.
     """
-    plt = _pyplot()
-    fig, axes = plt.subplots(1, len(searches), figsize=(5.5 * len(searches), 4))
-    for ax, (name, table) in zip(np.atleast_1d(axes), searches.items(), strict=True):
-        ax.errorbar(
-            table["alpha"], table["cv_rmse"], yerr=table["cv_rmse_std"], marker="o"
-        )
-        ax.axvline(best[name], color="C3", ls="--", lw=1, label="chosen")
-        ax.set_xscale("log")
-        ax.set_xlabel("alpha")
-        ax.set_ylabel("CV RMSE")
-        ax.set_title(name)
-        ax.grid(alpha=0.3)
-        ax.legend(fontsize=8)
+    fig = _param_figure(
+        curves,
+        param=param,
+        metric=metric,
+        label=label,
+        best=best,
+        log_x=log_x,
+        train_metric=train_metric,
+    )
     return _save(fig, path)
 
 

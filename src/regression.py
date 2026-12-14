@@ -43,7 +43,7 @@ from evaluation import evaluate_regression
 from features import FeatureEngineer
 from features.ratios import RATIO_SOURCES
 from preprocessor import Preprocessor
-from report_plots import plot_alpha_curve, plot_residuals
+from report_plots import plot_param_curve, plot_residuals
 from settings import get_training_settings
 from trainer import threaded
 
@@ -496,10 +496,13 @@ def cli() -> None:
             {m: results[m].test_pred for m in shown},
             figures / "regression_residuals.png",
         ),
-        plot_alpha_curve(
+        plot_param_curve(
             {m: s.cv_results for m, s in searches.items()},
-            {m: s.best_alpha for m, s in searches.items()},
             figures / "regression_alpha.png",
+            param="alpha",
+            metric="cv_rmse",
+            label="CV RMSE",
+            best={m: s.best_alpha for m, s in searches.items()},
         ),
     ]
     logger.info("Regression results:\n%s", table.to_string(index=False))
