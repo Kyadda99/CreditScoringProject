@@ -49,6 +49,8 @@ cs-nn-download-documents = "nn.documents_data:main"
 cs-train-text = "nn.flows:text_main"
 cs-train-documents = "nn.flows:documents_main"
 cs-train-mlp = "nn.flows:tabular_main"
+cs-tune-text = "nn.text_search:cli"
+cs-compare-mlp = "nn.tabular_comparison:cli"
 cs-nn-serve = "nn_service.app:main"
 cs-nn-worker = "nn_service.worker:main"
 

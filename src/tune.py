@@ -157,15 +157,18 @@ def build_objective(
 
 
 def make_study(
-    storage: str | None = None, study_name: str = STUDY_NAME
+    storage: str | None = None,
+    study_name: str = STUDY_NAME,
+    pruner: optuna.pruners.BasePruner | None = None,
 ) -> optuna.Study:
-    """Create a reproducible study maximising PR-AUC.
+    """Create a reproducible study that maximises its objective.
 
     Args:
         storage: Optuna storage URL, e.g. `sqlite:///...`; in memory when
             `None`. A stored study of the same name is deleted first, so a
             re-run starts from zero trials.
         study_name: Study name.
+        pruner: Stops weak trials early; Optuna's default when `None`.
 
     Returns:
         An empty `optuna.Study` with a seeded `TPESampler`.
@@ -180,6 +183,7 @@ def make_study(
         study_name=study_name,
         storage=storage,
         sampler=optuna.samplers.TPESampler(seed=RANDOM_STATE),
+        pruner=pruner,
     )
 
 

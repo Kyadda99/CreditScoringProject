@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -416,6 +416,88 @@ def plot_learning_curves(
     path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path, dpi=120)
     plt.close(fig)
+
+
+def plot_history_overlay(
+    histories: Mapping[str, Sequence[EpochRecord]],
+    path: Path,
+    *,
+    best_epochs: Mapping[str, int] | None = None,
+) -> Path:
+    """Plot several training histories on one figure, one colour per label.
+
+    Left: train loss (dashed) and validation loss (solid). Right: the
+    validation metric, which every history must share. A label's best epoch
+    is marked with a dotted line in its colour.
+
+    Args:
+        histories: `{label: output of fit}`.
+        path: PNG to write; parent directories are created.
+        best_epochs: `{label: epoch}` to mark; labels left out are not marked.
+
+    Returns:
+        `path`.
+    """
+    if not histories:
+        raise ValueError("no histories to plot")
+    best_epochs = best_epochs or {}
+    names = set()
+    for label, history in histories.items():
+        if not history:
+            raise ValueError(f"history {label!r} is empty")
+        names.add(history[0].metric_name)
+        best = best_epochs.get(label)
+        if best is not None and best not in {r.epoch for r in history}:
+            raise ValueError(f"best epoch {best} is not in history {label!r}")
+    if len(names) != 1:
+        raise ValueError(f"histories record different metrics: {sorted(names)}")
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    name = names.pop()
+    fig, (loss_ax, metric_ax) = plt.subplots(1, 2, figsize=(11, 4))
+    for index, (label, history) in enumerate(histories.items()):
+        colour = f"C{index}"
+        epochs = [r.epoch for r in history]
+        loss_ax.plot(
+            epochs,
+            [r.train_loss for r in history],
+            linestyle="--",
+            color=colour,
+            label=f"{label} train",
+        )
+        loss_ax.plot(
+            epochs,
+            [r.val_loss for r in history],
+            marker="o",
+            color=colour,
+            label=f"{label} val",
+        )
+        metric_ax.plot(
+            epochs,
+            [r.val_metric for r in history],
+            marker="o",
+            color=colour,
+            label=label,
+        )
+        if label in best_epochs:
+            for ax in (loss_ax, metric_ax):
+                ax.axvline(best_epochs[label], color=colour, linestyle=":")
+    for ax in (loss_ax, metric_ax):
+        ax.set_xlabel("epoch")
+        ax.grid(alpha=0.3)
+        ax.legend()
+    loss_ax.set_ylabel("loss")
+    loss_ax.set_title("Loss")
+    metric_ax.set_ylabel(name)
+    metric_ax.set_title(f"Validation {name}")
+    fig.tight_layout()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=120)
+    plt.close(fig)
+    return path
 
 
 def plot_confusion_matrix(

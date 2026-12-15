@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import warnings
+
 import pytest
 import torch
 
@@ -9,7 +11,7 @@ from nn.text_model import TextLSTMClassifier
 from nn.tokenizer import pad_batch
 
 
-def _model(*, bidirectional: bool = True) -> TextLSTMClassifier:
+def _model(*, bidirectional: bool = True, num_layers: int = 1) -> TextLSTMClassifier:
     torch.manual_seed(0)
     model = TextLSTMClassifier(
         vocab_size=30,
@@ -18,6 +20,7 @@ def _model(*, bidirectional: bool = True) -> TextLSTMClassifier:
         num_classes=4,
         dropout=0.5,
         bidirectional=bidirectional,
+        num_layers=num_layers,
     )
     return model.eval()
 
@@ -31,9 +34,12 @@ def test_output_shape_for_a_padded_batch_of_mixed_lengths(
     assert logits.shape == (3, 4)
 
 
+@pytest.mark.parametrize("num_layers", [1, 2])
 @pytest.mark.parametrize("bidirectional", [True, False])
-def test_padding_does_not_change_a_sequences_logits(bidirectional: bool) -> None:
-    model = _model(bidirectional=bidirectional)
+def test_padding_does_not_change_a_sequences_logits(
+    bidirectional: bool, num_layers: int
+) -> None:
+    model = _model(bidirectional=bidirectional, num_layers=num_layers)
     alone_ids, alone_lengths = pad_batch([[4, 5, 6]])
     batch_ids, batch_lengths = pad_batch([[4, 5, 6], [7, 8, 9, 10, 11, 12, 13]])
     assert batch_ids.shape[1] > alone_ids.shape[1]
@@ -92,3 +98,36 @@ def test_gradients_reach_the_embedding() -> None:
     model(ids, lengths).sum().backward()
     assert model.embedding.weight.grad is not None
     assert torch.count_nonzero(model.embedding.weight.grad[2]) > 0
+
+
+def test_two_layer_lstm_has_dropout_between_layers() -> None:
+    model = TextLSTMClassifier(
+        vocab_size=30,
+        embed_dim=8,
+        hidden_dim=6,
+        num_classes=4,
+        dropout=0.3,
+        num_layers=2,
+    ).eval()
+    assert model.lstm.num_layers == 2
+    assert model.lstm.dropout == 0.3
+    ids, lengths = pad_batch([[2, 3, 4], [5]])
+    assert model(ids, lengths).shape == (2, 4)
+
+
+def test_one_layer_lstm_has_no_inter_layer_dropout() -> None:
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        model = TextLSTMClassifier(
+            vocab_size=30, embed_dim=8, hidden_dim=6, num_classes=4, dropout=0.3
+        )
+    assert model.lstm.num_layers == 1
+    assert model.lstm.dropout == 0.0
+
+
+@pytest.mark.parametrize("bidirectional", [True, False])
+def test_two_layer_features_come_from_the_top_layer(bidirectional: bool) -> None:
+    model = _model(bidirectional=bidirectional, num_layers=2).train()
+    ids = torch.tensor([[2, 3, 4], [5, 6, 0]])
+    model(ids, torch.tensor([3, 2])).sum().backward()
+    assert torch.count_nonzero(model.lstm.weight_hh_l1.grad) > 0

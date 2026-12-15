@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import logging
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,7 @@ from nn.text_model import TextLSTMClassifier
 from nn.tokenizer import EncodedTexts, Vocabulary
 from nn.training import (
     EarlyStopping,
+    EpochRecord,
     balanced_class_weights,
     classification_scores,
     evaluate_with_predictions,
@@ -82,6 +84,22 @@ NUM_WORKERS = 0
 TEXT_EXPERIMENT_NAME = "nn-text"
 LSTM_RUN_NAME = "lstm"
 BASELINE_RUN_NAME = "tfidf_logreg"
+
+
+@dataclass(frozen=True)
+class LSTMConfig:
+    """The LSTM settings a depth comparison or a search varies.
+
+    The defaults are the module constants, i.e. the served configuration.
+    """
+
+    hidden_dim: int = HIDDEN_DIM
+    num_layers: int = 1
+    dropout: float = DROPOUT
+    learning_rate: float = LEARNING_RATE
+
+
+DEFAULT_LSTM_CONFIG = LSTMConfig()
 
 
 def label_classes(train: pd.DataFrame) -> list[str]:
@@ -172,27 +190,37 @@ def _loader(
     )
 
 
-def _hyperparameters(vocab: Vocabulary, num_classes: int) -> dict[str, Any]:
+def _hyperparameters(
+    vocab: Vocabulary, num_classes: int, config: LSTMConfig
+) -> dict[str, Any]:
     """Constructor arguments of `TextLSTMClassifier`, stored in the artifact."""
-    return {
+    hyperparameters: dict[str, Any] = {
         "vocab_size": len(vocab),
         "embed_dim": EMBED_DIM,
-        "hidden_dim": HIDDEN_DIM,
+        "hidden_dim": config.hidden_dim,
         "num_classes": num_classes,
-        "dropout": DROPOUT,
+        "dropout": config.dropout,
         "bidirectional": BIDIRECTIONAL,
     }
+    # Omitted for one layer so a served image built before the key existed
+    # can still load a retrained bundle.
+    if config.num_layers > 1:
+        hyperparameters["num_layers"] = config.num_layers
+    return hyperparameters
 
 
 def train_lstm(
     splits: dict[str, pd.DataFrame],
     classes: Sequence[str],
     *,
-    output: Path,
+    output: Path | None,
     report_dir: Path,
     track: bool,
     epochs: int = MAX_EPOCHS,
     device: torch.device | None = None,
+    config: LSTMConfig = DEFAULT_LSTM_CONFIG,
+    run_name: str = LSTM_RUN_NAME,
+    on_epoch: Callable[[EpochRecord], None] | None = None,
 ) -> dict[str, Any]:
     """Train the LSTM, score it on the test split and write the bundle.
 
@@ -205,37 +233,42 @@ def train_lstm(
     Args:
         splits: `train`, `val` and `test` frames from `split_frame`.
         classes: Class names in output-index order.
-        output: Where the bundle is written.
+        output: Where the bundle is written; `None` writes no bundle.
         report_dir: Where plots and the per-class report are written.
         track: Log to the active MLflow experiment.
         epochs: Upper bound on epochs.
         device: Where to train; `select_device()` when `None`.
+        config: Hidden size, depth, dropout and learning rate.
+        run_name: MLflow run name and report file prefix.
+        on_epoch: Called after every epoch, after the MLflow logger. An
+            exception it raises ends training before the test split is read.
 
     Returns:
-        `{"run_id", "metrics", "best_epoch", "epochs_run"}`.
+        `{"run_id", "metrics", "best_epoch", "epochs_run", "history",
+        "n_parameters", "best_val_macro_f1"}`; the last is the validation
+        macro-F1 of the restored epoch.
     """
     seed_everything(SEED)
     device = device if device is not None else select_device()
     train, val, test = splits["train"], splits["val"], splits["test"]
     vocab = Vocabulary.build(train["text"], min_freq=MIN_FREQ, max_size=MAX_VOCAB)
-    hyperparameters = _hyperparameters(vocab, len(classes))
+    hyperparameters = _hyperparameters(vocab, len(classes), config)
 
     train_loader = _loader(train, classes, vocab, shuffle=True)
     val_loader = _loader(val, classes, vocab, shuffle=False)
-    test_loader = _loader(test, classes, vocab, shuffle=False)
 
     model = TextLSTMClassifier(**hyperparameters).to(device)
     weights = balanced_class_weights(_indices(train["label"], classes), len(classes))
     loss_fn = nn.CrossEntropyLoss(weight=weights.to(device))
     optimizer = torch.optim.Adam(
-        model.parameters(), lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY
+        model.parameters(), lr=config.learning_rate, weight_decay=WEIGHT_DECAY
     )
     scheduler = ReduceLROnPlateau(
         optimizer, mode="min", factor=LR_FACTOR, patience=LR_PATIENCE
     )
 
     with (
-        mlflow_run(track, LSTM_RUN_NAME) as run_id,
+        mlflow_run(track, run_name) as run_id,
         tempfile.TemporaryDirectory() as tmp,
     ):
         stopper = EarlyStopping(
@@ -249,7 +282,7 @@ def train_lstm(
                     "min_freq": MIN_FREQ,
                     "max_vocab": MAX_VOCAB,
                     "batch_size": BATCH_SIZE,
-                    "learning_rate": LEARNING_RATE,
+                    "learning_rate": config.learning_rate,
                     "weight_decay": WEIGHT_DECAY,
                     "max_epochs": epochs,
                     "patience": PATIENCE,
@@ -274,9 +307,10 @@ def train_lstm(
             loss_fn=loss_fn,
             device=device,
             clip_norm=CLIP_NORM,
-            on_epoch=mlflow_epoch_logger(track),
+            on_epoch=_chain(mlflow_epoch_logger(track), on_epoch),
         )
 
+        test_loader = _loader(test, classes, vocab, shuffle=False)
         test_scores, y_test, test_pred = evaluate_with_predictions(
             model, test_loader, device, loss_fn=loss_fn
         )
@@ -288,33 +322,36 @@ def train_lstm(
             "epochs_run": float(len(history)),
             "best_val_loss": stopper.best_loss,
         }
-        save_nn_bundle(
-            output,
-            model,
-            {
-                "kind": "text",
-                "classes": list(classes),
-                "vocab": vocab.to_dict(),
-                "max_len": MAX_LEN,
-                "hyperparameters": hyperparameters,
-                "metrics": metrics,
-                "best_epoch": stopper.best_epoch,
-                "epochs_run": len(history),
-                "rows_train": len(train),
-            },
-        )
+        if output is not None:
+            save_nn_bundle(
+                output,
+                model,
+                {
+                    "kind": "text",
+                    "classes": list(classes),
+                    "vocab": vocab.to_dict(),
+                    "max_len": MAX_LEN,
+                    "hyperparameters": hyperparameters,
+                    "metrics": metrics,
+                    "best_epoch": stopper.best_epoch,
+                    "epochs_run": len(history),
+                    "rows_train": len(train),
+                },
+            )
         if track:
             mlflow.log_metrics(metrics)
-            mlflow.log_artifact(str(output))
+            if output is not None:
+                mlflow.log_artifact(str(output))
 
-        curves = report_dir / f"{LSTM_RUN_NAME}_learning_curves.png"
+        curves = report_dir / f"{run_name}_learning_curves.png"
         plot_learning_curves(history, curves, best_epoch=stopper.best_epoch)
         if track:
             mlflow.log_artifact(str(curves))
-        write_test_report(y_test, test_pred, classes, report_dir, LSTM_RUN_NAME, track)
+        write_test_report(y_test, test_pred, classes, report_dir, run_name, track)
 
     logger.info(
-        "LSTM: best epoch %d of %d; %s",
+        "%s: best epoch %d of %d; %s",
+        run_name,
         stopper.best_epoch,
         len(history),
         metrics,
@@ -324,4 +361,20 @@ def train_lstm(
         "metrics": metrics,
         "best_epoch": stopper.best_epoch,
         "epochs_run": len(history),
+        "history": history,
+        "n_parameters": sum(p.numel() for p in model.parameters()),
+        "best_val_macro_f1": next(
+            r.val_metric for r in history if r.epoch == stopper.best_epoch
+        ),
     }
+
+
+def _chain(
+    *callbacks: Callable[[EpochRecord], None] | None,
+) -> Callable[[EpochRecord], None]:
+    def call(record: EpochRecord) -> None:
+        for callback in callbacks:
+            if callback is not None:
+                callback(record)
+
+    return call

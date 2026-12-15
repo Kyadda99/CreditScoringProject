@@ -15,6 +15,7 @@ from nn.baseline import build_tfidf_baseline
 from nn.text_model import TextLSTMClassifier
 from nn.text_training import (
     MAX_LEN,
+    LSTMConfig,
     baseline_params,
     label_classes,
     run_baseline,
@@ -171,3 +172,126 @@ def test_lstm_vocabulary_comes_from_training_texts_only(trained: Trained) -> Non
     }
     assert set(metadata["vocab"]["tokens"]) <= training_words
     assert len(vocab) > 2
+
+
+def test_no_bundle_when_output_is_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise AssertionError("a bundle was written")
+
+    monkeypatch.setattr(text_training, "save_nn_bundle", refuse)
+    splits = _splits()
+    result = train_lstm(
+        splits,
+        label_classes(splits["train"]),
+        output=None,
+        report_dir=tmp_path / "reports",
+        track=False,
+        epochs=1,
+        device=CPU,
+    )
+    assert not list(tmp_path.rglob("*.pt"))
+    assert len(result["history"]) == result["epochs_run"] == 1
+    best = next(r for r in result["history"] if r.epoch == result["best_epoch"])
+    assert result["best_val_macro_f1"] == best.val_metric
+    assert result["n_parameters"] > 0
+
+
+def test_config_reaches_the_model_and_params(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logged: dict = {}
+    built: list[TextLSTMClassifier] = []
+    original = text_training.TextLSTMClassifier
+
+    def spy(**kwargs: object) -> TextLSTMClassifier:
+        built.append(original(**kwargs))
+        return built[-1]
+
+    monkeypatch.setattr(text_training, "TextLSTMClassifier", spy)
+    monkeypatch.setattr(text_training.mlflow, "log_params", logged.update)
+    monkeypatch.setattr(text_training.mlflow, "log_metrics", lambda *a, **k: None)
+    monkeypatch.setattr(text_training.mlflow, "log_artifact", lambda *a, **k: None)
+    monkeypatch.setattr(text_training, "mlflow_epoch_logger", lambda track: None)
+    monkeypatch.setattr(text_training, "write_test_report", lambda *a, **k: None)
+
+    class _Run:
+        def __enter__(self) -> str:
+            return "run"
+
+        def __exit__(self, *exc: object) -> None:
+            return None
+
+    monkeypatch.setattr(text_training, "mlflow_run", lambda track, name: _Run())
+    config = LSTMConfig(hidden_dim=16, num_layers=2, dropout=0.1, learning_rate=5e-4)
+    splits = _splits()
+    train_lstm(
+        splits,
+        label_classes(splits["train"]),
+        output=None,
+        report_dir=tmp_path,
+        track=True,
+        epochs=1,
+        device=CPU,
+        config=config,
+    )
+    assert built[0].lstm.hidden_size == 16
+    assert built[0].lstm.num_layers == 2
+    assert (logged["hidden_dim"], logged["num_layers"]) == (16, 2)
+    assert (logged["dropout"], logged["learning_rate"]) == (0.1, 5e-4)
+
+
+def test_on_epoch_exception_stops_before_test(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def never(*args: object, **kwargs: object) -> None:
+        raise AssertionError("test texts were scored")
+
+    def stop(record: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(text_training, "evaluate_with_predictions", never)
+    splits = _splits()
+    with pytest.raises(KeyboardInterrupt):
+        train_lstm(
+            splits,
+            label_classes(splits["train"]),
+            output=None,
+            report_dir=tmp_path,
+            track=False,
+            epochs=2,
+            device=CPU,
+            on_epoch=stop,
+        )
+
+
+def test_a_one_layer_bundle_keeps_the_old_hyperparameter_keys(tmp_path: Path) -> None:
+    splits = _splits()
+    output = tmp_path / "text_lstm.pt"
+    train_lstm(
+        splits,
+        label_classes(splits["train"]),
+        output=output,
+        report_dir=tmp_path / "reports",
+        track=False,
+        epochs=1,
+        device=CPU,
+    )
+    assert "num_layers" not in load_nn_bundle(output)[1]["hyperparameters"]
+
+
+def test_a_two_layer_bundle_records_its_depth(tmp_path: Path) -> None:
+    splits = _splits()
+    output = tmp_path / "text_lstm.pt"
+    train_lstm(
+        splits,
+        label_classes(splits["train"]),
+        output=output,
+        report_dir=tmp_path / "reports",
+        track=False,
+        epochs=1,
+        device=CPU,
+        config=LSTMConfig(num_layers=2),
+    )
+    assert load_nn_bundle(output)[1]["hyperparameters"]["num_layers"] == 2

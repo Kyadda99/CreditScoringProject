@@ -248,3 +248,11 @@ def test_text_bundle_with_mismatched_classes_is_rejected(tmp_path: Path) -> None
     )
     with pytest.raises(ValueError, match="classes"):
         TextClassifier.from_artifact(path)
+
+
+def test_bundle_without_num_layers_still_loads(model_dir: Path) -> None:
+    _, metadata = load_nn_bundle(model_dir / TEXT_MODEL_FILENAME)
+    assert "num_layers" not in metadata["hyperparameters"]
+    classifier = TextClassifier.from_artifact(model_dir / TEXT_MODEL_FILENAME)
+    assert classifier.model.lstm.num_layers == 1
+    assert _sums_to_one(classifier.predict(b"pay my credit card"))

@@ -10,7 +10,7 @@ from nn.tokenizer import Vocabulary
 
 
 class TextLSTMClassifier(nn.Module):
-    """Embedding -> (bi)LSTM -> dropout -> linear.
+    """Embedding -> (bi)LSTM, one or more layers -> dropout -> linear.
 
     The sequence is packed with its true lengths, so the LSTM never reads the
     padding: the final state of each direction comes from the sequence's own
@@ -25,15 +25,26 @@ class TextLSTMClassifier(nn.Module):
         num_classes: int,
         dropout: float,
         bidirectional: bool = True,
+        num_layers: int = 1,
     ) -> None:
-        """Build the layers; `vocab_size` includes the PAD and UNK ids."""
+        """Build the layers; `vocab_size` includes the PAD and UNK ids.
+
+        With more than one layer, `dropout` also applies between the LSTM
+        layers. Bundles saved before `num_layers` existed rebuild as one layer.
+        """
         super().__init__()
         self.embedding = nn.Embedding(vocab_size, embed_dim, padding_idx=Vocabulary.PAD)
         self.embed_dropout = nn.Dropout(dropout)
         self.lstm = nn.LSTM(
-            embed_dim, hidden_dim, batch_first=True, bidirectional=bidirectional
+            embed_dim,
+            hidden_dim,
+            num_layers=num_layers,
+            batch_first=True,
+            bidirectional=bidirectional,
+            dropout=dropout if num_layers > 1 else 0.0,
         )
         directions = 2 if bidirectional else 1
+        self.directions = directions
         self.dropout = nn.Dropout(dropout)
         self.head = nn.Linear(hidden_dim * directions, num_classes)
 
@@ -44,6 +55,7 @@ class TextLSTMClassifier(nn.Module):
             embedded, lengths.cpu(), batch_first=True, enforce_sorted=False
         )
         _, (hidden, _) = self.lstm(packed)
-        # hidden is [directions, B, H]; join the last forward and backward states.
-        features = torch.cat(list(hidden), dim=1)
+        # hidden is [layers * directions, B, H]; join the top layer's last
+        # forward and backward states.
+        features = torch.cat(list(hidden[-self.directions :]), dim=1)
         return self.head(self.dropout(features))

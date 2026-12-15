@@ -326,7 +326,8 @@ Macro-F1 is the main metric because the purposes are imbalanced.
   two epochs later and 10% lower.
 - **The baseline beats the LSTM.** Borrowers usually name the purpose
   ("wedding", "car") and the texts are short, so a bag of words already holds
-  the signal. The LSTM was not tuned to change that.
+  the signal. A second LSTM layer and a hyperparameter search did not
+  change that (below).
 - The most frequent CNN confusions are between pages with similar layouts:
   budget and invoice, scientific report and presentation, form and invoice,
   letter and memo. At 224 x 224 pixels the text is not
@@ -345,6 +346,21 @@ Tabular MLP on the Home Credit test rows (seed 42, best validation epoch):
   falling: after a few epochs the network memorises the training rows.
 - **The annuity gains most:** R2 0.778 against 0.666, MAE 25% lower.
 
+Further experiments, recorded and not served (`cs-compare-mlp`, `cs-tune-text`):
+
+| Experiment | Result |
+|---|---|
+| MLP size, default task | hidden (64, 32): 12,961 parameters, PR-AUC 0.241; hidden (256, 128): 72,097 parameters, PR-AUC 0.236. The large network overfits three epochs sooner |
+| MLP under the classical comparison protocol | out-of-fold PR-AUC 0.229 (small) and 0.228 (large), level with logistic regression (0.228) and below XGBoost (0.248) |
+| LSTM depth | 2 layers: macro-F1 0.510 against 0.508 for 1 layer, accuracy 3.8 points lower, 68% more run time |
+| LSTM search (Optuna, 12 trials on 30% of the training texts, best setting refit on the full training split) | hidden 64, dropout 0.48, learning rate 2.8e-3: macro-F1 0.503, level with the default settings (0.508) and below the TF-IDF baseline (0.544) |
+
+- **Neither extra capacity nor tuning moves the networks.** On the default
+  task the MLP stays level with logistic regression; on the descriptions the
+  bag-of-words baseline still wins.
+- **A 12-trial search is a small sample.** Ten of its trials were random,
+  so it found a setting as good as the default, not a better one.
+
 ### Data and training
 
 ```bash
@@ -354,6 +370,8 @@ uv run cs-train-text             # Prefect flow: TF-IDF baseline + LSTM -> model
 uv run cs-train-documents        # Prefect flow: ResNet18 transfer learning -> models/nn/document_cnn.pt
                                  # (--no-augment / --no-pretrained train the comparison variants)
 uv run cs-train-mlp --task all   # Prefect flow: tabular MLP for default, income type and annuity
+uv run cs-compare-mlp             # optional: small vs large MLP; MLP rows next to cs-final-compare's table
+uv run cs-tune-text               # optional: 1- vs 2-layer LSTM, Optuna search on 30% of the texts; no bundle written
 ```
 
 `uv sync` installs PyTorch from the CUDA 13.0 index on Windows and from the

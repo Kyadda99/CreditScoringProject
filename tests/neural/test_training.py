@@ -25,6 +25,7 @@ from nn.training import (
     mlflow_epoch_logger,
     mlflow_run,
     plot_confusion_matrix,
+    plot_history_overlay,
     plot_learning_curves,
     predict,
     write_test_report,
@@ -548,3 +549,49 @@ def test_learning_curve_panel_titled_by_metric(tmp_path: Path) -> None:
         plot_learning_curves(history, tmp_path / "curves.png")
     assert _is_png(tmp_path / "curves.png")
     assert "Validation pr_auc" in titles
+
+
+def _history(metric: str = "macro_f1", epochs: int = 3) -> list[EpochRecord]:
+    return [
+        EpochRecord(
+            epoch=e,
+            train_loss=1.0 / e,
+            val_loss=0.9 / e,
+            val_metric=0.1 * e,
+            lr=1e-3,
+            metric_name=metric,
+        )
+        for e in range(1, epochs + 1)
+    ]
+
+
+def test_overlay_writes_a_png_for_two_histories(tmp_path: Path) -> None:
+    path = tmp_path / "plots" / "overlay.png"
+    returned = plot_history_overlay(
+        {"small": _history(epochs=2), "large": _history(epochs=3)},
+        path,
+        best_epochs={"small": 2, "large": 1},
+    )
+    assert returned == path
+    assert _is_png(path)
+
+
+def test_overlay_rejects_an_empty_mapping_or_history(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="no histories"):
+        plot_history_overlay({}, tmp_path / "a.png")
+    with pytest.raises(ValueError, match="empty"):
+        plot_history_overlay({"small": []}, tmp_path / "b.png")
+
+
+def test_overlay_rejects_histories_with_different_metrics(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="metric"):
+        plot_history_overlay(
+            {"a": _history("pr_auc"), "b": _history("macro_f1")}, tmp_path / "c.png"
+        )
+
+
+def test_overlay_rejects_a_best_epoch_outside_its_history(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="best epoch 7"):
+        plot_history_overlay(
+            {"a": _history()}, tmp_path / "d.png", best_epochs={"a": 7}
+        )

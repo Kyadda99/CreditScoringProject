@@ -246,3 +246,11 @@ def test_cli_passes_no_promote_through(
     monkeypatch.setattr(tune, "tune", lambda **kwargs: seen.update(kwargs))
     tune.cli()
     assert seen["promote_result"] is promote
+
+
+def test_make_study_accepts_a_pruner() -> None:
+    from tune import make_study
+
+    pruner = optuna.pruners.MedianPruner()
+    assert make_study(pruner=pruner).pruner is pruner
+    assert type(make_study().pruner) is type(optuna.create_study().pruner)
