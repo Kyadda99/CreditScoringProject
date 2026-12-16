@@ -248,6 +248,7 @@ docs/
 PLAN.md
 CLAUDE.md
 *.md
+!deploy/RUNBOOK.md
 
 # Kubernetes: generated dev credential, not for git.
 deploy/k8s/overlays/*/secret.env

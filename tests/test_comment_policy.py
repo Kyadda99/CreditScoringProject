@@ -42,6 +42,9 @@ DISCOVERY_GLOBS = (
     # held to the same standard.
     "deploy/**/*.yaml",
     "deploy/**/*.sh",
+    "deploy/**/*.md",
+    "deploy/compose/*.env",
+    "deploy/**/*.env.example",
 )
 
 # Directories that hold no hand-written prose.
@@ -227,9 +230,17 @@ def test_discovery_found_the_expected_files() -> None:
         "notebooks/01-eda.ipynb",
         "src/api/app.py",
         "tests/conftest.py",
+        "deploy/RUNBOOK.md",
+        "deploy/compose/api.env",
     ):
         assert expected in names, f"discovery missed {expected}"
     assert len(names) > 55, f"discovery found only {len(names)} files"
+
+
+def test_discovery_skips_local_secrets_and_reads_their_templates() -> None:
+    names = {_relative(p) for p in ALL_FILES}
+    assert "deploy/k8s/overlays/dev/secret.env.example" in names
+    assert not [name for name in names if name.endswith("secret.env")]
 
 
 def test_notebook_outputs_match_their_source() -> None:
