@@ -346,7 +346,8 @@ Tabular MLP on the Home Credit test rows (seed 42, best validation epoch):
   falling: after a few epochs the network memorises the training rows.
 - **The annuity gains most:** R2 0.778 against 0.666, MAE 25% lower.
 
-Further experiments, recorded and not served (`cs-compare-mlp`, `cs-tune-text`):
+Further experiments, recorded and not served (`cs-compare-mlp`, `cs-tune-text`,
+`cs-nn-export`, `cs-nn-embed`):
 
 | Experiment | Result |
 |---|---|
@@ -354,12 +355,18 @@ Further experiments, recorded and not served (`cs-compare-mlp`, `cs-tune-text`):
 | MLP under the classical comparison protocol | out-of-fold PR-AUC 0.229 (small) and 0.228 (large), level with logistic regression (0.228) and below XGBoost (0.248) |
 | LSTM depth | 2 layers: macro-F1 0.510 against 0.508 for 1 layer, accuracy 3.8 points lower, 68% more run time |
 | LSTM search (Optuna, 12 trials on 30% of the training texts, best setting refit on the full training split) | hidden 64, dropout 0.48, learning rate 2.8e-3: macro-F1 0.503, level with the default settings (0.508) and below the TF-IDF baseline (0.544) |
+| ONNX export, CPU, one thread | onnxruntime predicts the same class as PyTorch on 2,000 test descriptions and 64 test pages; logits differ by at most 5.2e-6 (LSTM) and 3.4e-5 (ResNet18). Median latency per item: LSTM 0.37 ms against 1.04 ms, ResNet18 33.3 ms against 50.2 ms. The files are no smaller: 9.18 MB against the 9.45 MB bundle, which also holds the vocabulary, and 44.8 MB for both ResNet18 files |
+| ResNet18 embeddings (512 values before the classifier) | 64% of each test page's 5 nearest neighbours share its class; per class this ranges from 0.88 (file folder) to 0.34 (scientific report) and follows the per-class F1 (Spearman 0.97) |
 
 - **Neither extra capacity nor tuning moves the networks.** On the default
   task the MLP stays level with logistic regression; on the descriptions the
   bag-of-words baseline still wins.
 - **A 12-trial search is a small sample.** Ten of its trials were random,
   so it found a setting as good as the default, not a better one.
+- **The exported LSTM scores one text at a time.** Neither ONNX exporter
+  handles packed sequences, so the export skips packing, which is exact for a
+  text without padding. The service scores one text per job, so nothing is
+  lost there.
 
 ### Data and training
 
@@ -372,6 +379,8 @@ uv run cs-train-documents        # Prefect flow: ResNet18 transfer learning -> m
 uv run cs-train-mlp --task all   # Prefect flow: tabular MLP for default, income type and annuity
 uv run cs-compare-mlp             # optional: small vs large MLP; MLP rows next to cs-final-compare's table
 uv run cs-tune-text               # optional: 1- vs 2-layer LSTM, Optuna search on 30% of the texts; no bundle written
+uv run cs-nn-export               # optional: both networks to ONNX (models/nn/onnx/), CPU benchmark against PyTorch
+uv run cs-nn-embed                # optional: ResNet18 embeddings of the test pages, nearest neighbours, t-SNE
 ```
 
 `uv sync` installs PyTorch from the CUDA 13.0 index on Windows and from the

@@ -93,9 +93,9 @@ def test_executed_deploy_scripts_are_executable_in_git() -> None:
 
 
 @pytest.mark.parametrize("job", ["integration", "kind"])
-def test_stack_jobs_do_not_install_torch(job: str) -> None:
+def test_stack_jobs_do_not_install_torch_or_onnx(job: str) -> None:
     env = _load(WORKFLOW)["jobs"][job]["env"]
-    assert env.get("UV_NO_GROUP") == "nn"
+    assert set(str(env.get("UV_NO_GROUP", "")).split()) == {"nn", "export"}
 
 
 def test_unit_test_job_installs_torch() -> None:

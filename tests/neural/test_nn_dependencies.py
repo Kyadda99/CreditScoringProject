@@ -111,3 +111,23 @@ def test_multipart_is_in_the_nn_group_only() -> None:
     assert "python-multipart" not in project
     scoring = _export("--no-default-groups")
     assert [line for line in scoring if line.startswith("python-multipart")] == []
+
+
+ONNX_TOOLCHAIN = {"onnx", "onnxscript", "onnxruntime"}
+
+
+def test_export_group_holds_the_onnx_toolchain() -> None:
+    assert ONNX_TOOLCHAIN <= _names("export")
+
+
+def test_onnx_stays_out_of_nn_and_project() -> None:
+    """The job-service image installs `nn` alone; ONNX is for local export only."""
+    project = {
+        re.split(r"[<>=!~\[; ]", d, maxsplit=1)[0].lower()
+        for d in PYPROJECT["project"]["dependencies"]
+    }
+    assert {name for name in _names("nn") | project if name.startswith("onnx")} == set()
+
+
+def test_export_is_a_default_group() -> None:
+    assert "export" in PYPROJECT["tool"]["uv"]["default-groups"]

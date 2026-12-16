@@ -1,7 +1,7 @@
-"""The serving modules import nothing from the training group.
+"""The serving modules import nothing from the training or export groups.
 
-The nn-serve image installs the `nn` group without `training`, so any of
-these imports would crash the API or the worker at startup.
+The nn-serve image installs the `nn` group alone, so any of these imports
+would crash the API or the worker at startup.
 """
 
 from __future__ import annotations
@@ -11,7 +11,16 @@ import sys
 
 import pytest
 
-TRAINING_ONLY = ("mlflow", "prefect", "matplotlib", "kagglehub", "optuna")
+TRAINING_ONLY = (
+    "mlflow",
+    "prefect",
+    "matplotlib",
+    "kagglehub",
+    "optuna",
+    "onnx",
+    "onnxruntime",
+    "onnxscript",
+)
 
 
 @pytest.mark.parametrize(

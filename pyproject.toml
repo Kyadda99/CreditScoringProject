@@ -51,6 +51,8 @@ cs-train-documents = "nn.flows:documents_main"
 cs-train-mlp = "nn.flows:tabular_main"
 cs-tune-text = "nn.text_search:cli"
 cs-compare-mlp = "nn.tabular_comparison:cli"
+cs-nn-export = "nn.export:cli"
+cs-nn-embed = "nn.embeddings:cli"
 cs-nn-serve = "nn_service.app:main"
 cs-nn-worker = "nn_service.worker:main"
 
@@ -104,11 +106,18 @@ nn = [
     # FastAPI needs it to parse the multipart document uploads of the job API.
     "python-multipart>=0.0.34",
 ]
+# The ONNX exporter and runtime, for local export and benchmarks only; no
+# image installs this group.
+export = [
+    "onnx>=1.23.2",
+    "onnxruntime>=1.32.0",
+    "onnxscript>=0.7.2",
+]
 
-# Locally we want dev for tests, training for cs-train and cs-download, and nn
-# for the neural networks. The scoring image deliberately skips all three.
+# Locally we want dev for tests, training for cs-train and cs-download, nn for
+# the neural networks and export for ONNX. The scoring image skips all four.
 [tool.uv]
-default-groups = ["dev", "training", "nn"]
+default-groups = ["dev", "training", "nn", "export"]
 # On Linux XGBoost pulls in `nvidia-nccl-cu13`, 288 MB of CUDA libraries for
 # collective communication between GPUs. The scoring service handles one row on
 # CPU and never sees a GPU, and the image grew from 700 MB to 1.4 GB because of
