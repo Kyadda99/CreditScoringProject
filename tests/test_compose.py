@@ -1,4 +1,4 @@
-"""Contract tests for the compose file's job-service profile, read as YAML."""
+"""Contract tests for the compose file, read as YAML."""
 
 from __future__ import annotations
 
@@ -7,6 +7,8 @@ from typing import Any
 
 import pytest
 import yaml
+
+from test_readme import _tracked_files
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 COMPOSE = PROJECT_ROOT / "docker-compose.yml"
@@ -73,3 +75,74 @@ def test_worker_is_healthy_only_once_it_can_take_jobs(
     worker = services["nn-worker"]
     ready_file = worker["environment"]["CS_READY_FILE"]
     assert worker["healthcheck"]["test"] == ["CMD", "test", "-f", ready_file]
+
+
+NETWORK = "credit-net"
+API_ENV = "deploy/compose/api.env"
+
+
+@pytest.fixture(scope="module")
+def compose() -> dict[str, Any]:
+    return yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))
+
+
+def _env_keys(path: Path) -> set[str]:
+    lines = path.read_text(encoding="utf-8").splitlines()
+    return {
+        line.split("=", 1)[0].strip()
+        for line in lines
+        if line.strip() and not line.startswith("#")
+    }
+
+
+def test_every_service_joins_the_explicit_network(compose: dict[str, Any]) -> None:
+    assert NETWORK in compose["networks"]
+    assert [
+        name
+        for name, service in compose["services"].items()
+        if NETWORK not in service.get("networks", [])
+    ] == []
+
+
+def test_api_reads_a_tracked_env_file(services: dict[str, Any]) -> None:
+    """A missing env file fails `compose up`, and CI checks out only tracked files."""
+    assert services["api"]["env_file"] == [API_ENV]
+    assert (PROJECT_ROOT / API_ENV).is_file()
+    assert API_ENV in _tracked_files()
+
+
+def test_api_env_file_holds_no_credentials() -> None:
+    keys = _env_keys(PROJECT_ROOT / API_ENV)
+    assert keys == {"CS_MODEL_PATH", "CS_REDIS_URL", "CS_CACHE_TTL_SECONDS"}
+
+
+def _env_file_paths(service: dict[str, Any]) -> list[str]:
+    """`env_file` as paths, whichever of its three compose forms is used."""
+    entries = service.get("env_file", [])
+    if isinstance(entries, str):
+        entries = [entries]
+    return [
+        Path(entry["path"] if isinstance(entry, dict) else entry).as_posix()
+        for entry in entries
+    ]
+
+
+@pytest.mark.parametrize(
+    "env_file", [".env", [".env"], [{"path": ".env", "required": False}]]
+)
+def test_env_file_paths_reads_every_compose_form(env_file: object) -> None:
+    assert _env_file_paths({"env_file": env_file}) == [".env"]
+
+
+def test_no_service_loads_the_project_env_file(services: dict[str, Any]) -> None:
+    """The project `.env` holds the Kaggle credentials."""
+    paths = [path for service in services.values() for path in _env_file_paths(service)]
+    assert [path for path in paths if Path(path).name == ".env"] == []
+
+
+def test_api_takes_its_settings_from_the_env_file_only(
+    services: dict[str, Any],
+) -> None:
+    """An inline block could interpolate a credential from the project `.env`."""
+    assert "environment" not in services["api"]
+    assert "KAGGLE" not in COMPOSE.read_text(encoding="utf-8")

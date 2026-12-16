@@ -1,5 +1,5 @@
-# The build context must stay small. Without this file the 158 MB CSV and the
-# whole .venv would be sent, slowing every build and inflating the layers.
+# The build context must stay small. Without this file the 158 MB CSV, the
+# whole .venv and the local model bundles would be sent, slowing every build.
 .git/
 .venv/
 data/
@@ -9,9 +9,15 @@ docs/
 notebooks/
 .pytest_cache/
 .ruff_cache/
-__pycache__/
-*.pyc
+**/__pycache__/
+**/*.pyc
+.superpowers/
+build/
+.coverage
 .env
+deploy/k8s/overlays/*/secret.env
 tests/
 
-# models/ is deliberately not excluded: the artifact must enter the image.
+# Every target mounts the model at run time (compose volume, kind node,
+# Cloud Run bucket), so no image needs it.
+models/

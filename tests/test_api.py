@@ -208,13 +208,13 @@ def test_rejected_artifact_emits_no_model_loaded_event(
 def test_lifespan_fails_closed_when_schema_and_artifact_disagree(
     synthetic_artifact: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The feature contract and the artifact enter the image from two sources.
+    """The feature contract and the artifact reach the container from two sources.
 
-    The schema arrives in the wheel from git, the artifact by COPY from the host
-    disk. Without this check a mismatch raised nothing: a field present in the
-    schema but unknown to the model was silently dropped, and a feature the model
-    needed but the schema did not know came back as 422. The service kept scoring,
-    incorrectly.
+    The schema arrives in the wheel from git, the artifact through a volume
+    mounted at run time. Without this check a mismatch raised nothing: a field
+    present in the schema but unknown to the model was silently dropped, and a
+    feature the model needed but the schema did not know came back as 422.
+    The service kept scoring, incorrectly.
     """
     from config import FeatureGroups
 

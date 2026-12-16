@@ -133,7 +133,7 @@ def load_bundle(path: Path = DEFAULT_ARTIFACT_PATH) -> Bundle:
         )
     metadata = payload[_METADATA_KEY]
 
-    # The artifact is built outside the image and copied in, so nothing
+    # The artifact is built outside the image and mounted at run time, so nothing
     # guarantees version agreement. A warning, not an exception: a mismatch
     # usually works, but it is the first thing to check on odd results.
     trained_with = metadata.get("sklearn_version")

@@ -5,8 +5,9 @@ Aliases, not the retired stages. The registry holds one model named
 alias points at exactly one of them.
 
 The registry is a training-side concern: the container does not use MLflow and
-does not reach the network at startup. The champion enters the image through
-`export_champion` as a plain joblib file, with its provenance recorded.
+does not reach the network at startup. The champion leaves the registry through
+`export_champion` as a plain joblib file, with its provenance recorded, and is
+mounted into the container at run time.
 """
 
 from __future__ import annotations

@@ -21,12 +21,11 @@ services:
       args: *build-args
       secrets: *build-secrets
     profiles: [serve]
+    networks: [credit-net]
     ports:
       - "8080:8080"
-    environment:
-      CS_MODEL_PATH: /models/pipeline.joblib
-      CS_REDIS_URL: redis://redis:6379/0
-      CS_CACHE_TTL_SECONDS: "300"
+    env_file:
+      - deploy/compose/api.env
     volumes:
       - model-artifact:/models:ro
     depends_on:
@@ -57,6 +56,7 @@ services:
   redis:
     image: redis:7-alpine
     profiles: [serve, nn]
+    networks: [credit-net]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -79,6 +79,7 @@ services:
       secrets: *build-secrets
     image: credit-scoring/nn:local
     profiles: [nn]
+    networks: [credit-net]
     ports:
       - "8090:8090"
     environment:
@@ -109,6 +110,7 @@ services:
     build: *nn-build
     image: credit-scoring/nn:local
     profiles: [nn]
+    networks: [credit-net]
     command: ["cs-nn-worker"]
     environment:
       CS_REDIS_URL: redis://redis:6379/0
@@ -144,6 +146,7 @@ services:
       args: *build-args
       secrets: *build-secrets
     profiles: [train]
+    networks: [credit-net]
     command:
       - mlflow
       - server
@@ -163,6 +166,7 @@ services:
   prefect:
     image: prefecthq/prefect:3-latest
     profiles: [train]
+    networks: [credit-net]
     command: ["prefect", "server", "start", "--host", "0.0.0.0"]
     ports:
       - "4200:4200"
@@ -187,6 +191,7 @@ services:
       args: *build-args
       secrets: *build-secrets
     profiles: [train]
+    networks: [credit-net]
     environment:
       CS_MODEL_PATH: /models/pipeline.joblib
       CS_DATA_PATH: /data/raw/application_train.csv
@@ -201,6 +206,12 @@ services:
         condition: service_healthy
     # One-shot job: `unless-stopped` would restart it forever after it succeeds.
     restart: "no"
+
+# Services reach each other by service name (redis, prefect, mlflow) on this
+# network.
+networks:
+  credit-net:
+    driver: bridge
 
 secrets:
   ca-bundle:
