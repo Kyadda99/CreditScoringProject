@@ -176,6 +176,7 @@ used in a ratio must still be accepted, or the ratio is always NaN.
 
 ENGINEERED_FEATURES: tuple[str, ...] = (
     "ANNUITY_INCOME_RATIO",
+    "BUREAU_INQUIRY_RECENT_SHARE",
     "BUREAU_INQUIRY_TOTAL",
     "CREDIT_INCOME_RATIO",
     "CREDIT_TERM",

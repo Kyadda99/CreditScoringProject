@@ -98,9 +98,12 @@ costs 10x a false alarm).
 - The default grid compares three algorithms x three imbalance strategies.
   SMOTE lost to class weights on every algorithm. Class weights moved the
   operating point, not the ranking.
-- Nine engineered features (debt-to-income, credit term, bureau inquiry total,
-  external-score mean and others) are computed inside the pipeline, so the API
-  accepts raw columns.
+- Ten engineered features (debt-to-income, credit term, bureau inquiry total,
+  the recent share of bureau inquiries, external-score mean and others) are
+  computed inside the pipeline, so the API accepts raw columns. Every result
+  in this README, including the regression, classical and MLP tables, was
+  trained with the first nine; `BUREAU_INQUIRY_RECENT_SHARE` was added later,
+  and the served model keeps its own feature list until it is retrained.
 
 Every variant, the ROC and precision-recall curves and the importance table
 are logged to the MLflow experiment `credit-scoring-lr-rework` by
@@ -469,6 +472,56 @@ uv run pytest
   `CS_LOAD_REPEAT_RATE` sets the share of repeated payloads, which is the
   cache hit rate.
 
+## Evidence by credential
+
+Where each of the four micro-credentials is shown in this repository.
+
+### Budowanie modeli uczenia maszynowego
+
+| Outcome | Where |
+|---|---|
+| EDA: distributions, missing data and causes, outliers | [`notebooks/01-eda.ipynb`](notebooks/01-eda.ipynb), [`src/eda.py`](src/eda.py) |
+| Engineered features, incl. debt-to-income and inquiries over time | [`src/features/ratios.py`](src/features/ratios.py), [`tests/test_features_ratios.py`](tests/test_features_ratios.py) |
+| Several algorithms, imbalance handling, threshold | [`src/strategies.py`](src/strategies.py), [`src/trainer.py`](src/trainer.py), [`src/evaluation.py`](src/evaluation.py) |
+| Fair LR vs XGBoost comparison, Box-Cox, selection | [`src/comparison.py`](src/comparison.py), [`src/transforms.py`](src/transforms.py), [`src/selection.py`](src/selection.py), [`src/final_comparison.py`](src/final_comparison.py) |
+| Hyperparameter tuning | [`src/tune.py`](src/tune.py) (Optuna), [`src/lr_search.py`](src/lr_search.py), [`src/classical_models.py`](src/classical_models.py) (grid search) |
+| Regression and cross-validation strategies | [`src/regression.py`](src/regression.py), [`src/cv_strategies.py`](src/cv_strategies.py) |
+| Tracking, registry, quality gate | [`src/registry.py`](src/registry.py), [`src/quality_gate.py`](src/quality_gate.py), [`tests/test_training_golden.py`](tests/test_training_golden.py) |
+
+### Budowanie modeli z wykorzystaniem sieci neuronowych
+
+| Outcome | Where |
+|---|---|
+| CNN with transfer learning and augmentation (document images) | [`src/nn/image_model.py`](src/nn/image_model.py), [`src/nn/document_training.py`](src/nn/document_training.py) |
+| RNN (LSTM) on text against a TF-IDF baseline | [`src/nn/text_model.py`](src/nn/text_model.py), [`src/nn/baseline.py`](src/nn/baseline.py), [`src/nn/text_search.py`](src/nn/text_search.py) |
+| Tabular MLP: binary, multiclass, regression; size comparison | [`src/nn/tabular_model.py`](src/nn/tabular_model.py), [`src/nn/tabular_comparison.py`](src/nn/tabular_comparison.py) |
+| Regularisation, early stopping, LR schedule | [`src/nn/training.py`](src/nn/training.py) |
+| ONNX export and inference benchmark; CNN embeddings | [`src/nn/export.py`](src/nn/export.py), [`src/nn/embeddings.py`](src/nn/embeddings.py) |
+| Serving the networks | [`src/nn_service/`](src/nn_service/), the [Neural networks](#neural-networks) section |
+
+### Implementacja systemow AI
+
+| Outcome | Where |
+|---|---|
+| OOP: `DataLoader`, `Preprocessor`, `ModelTrainer`, `Predictor` | [`src/data_loader.py`](src/data_loader.py), [`src/preprocessor.py`](src/preprocessor.py), [`src/trainer.py`](src/trainer.py), [`src/predictor.py`](src/predictor.py) |
+| Strategy pattern, SOLID | [`src/strategies.py`](src/strategies.py), [`tests/test_strategies.py`](tests/test_strategies.py) |
+| One sklearn pipeline, no train/serve skew | [`src/preprocessing.py`](src/preprocessing.py), [`src/features/__init__.py`](src/features/__init__.py) |
+| Orchestration with Prefect | [`src/flows.py`](src/flows.py), [`src/nn/flows.py`](src/nn/flows.py) |
+| Unit and integration tests | [`tests/`](tests/), [`tests/integration/`](tests/integration/) |
+
+### Wdrazanie modeli AI
+
+| Outcome | Where |
+|---|---|
+| Async API, middleware, event logging, Redis cache | [`src/api/`](src/api/) |
+| Multi-stage image, layer order, measured size and build time | [`Dockerfile`](Dockerfile), [`.dockerignore`](.dockerignore), [`deploy/RUNBOOK.md`](deploy/RUNBOOK.md) |
+| Multi-container stack, network, env file | [`docker-compose.yml`](docker-compose.yml), [`deploy/compose/api.env`](deploy/compose/api.env) |
+| Container and cluster operations | [`deploy/RUNBOOK.md`](deploy/RUNBOOK.md), [`deploy/k8s/operations-demo.sh`](deploy/k8s/operations-demo.sh) |
+| Kubernetes: namespaces, limits, probes, HPA, Service, Ingress | [`deploy/k8s/`](deploy/k8s/), [`deploy/kind/`](deploy/kind/) |
+| Load tests | [`tests/load/`](tests/load/) |
+| CI and a separate CD to Cloud Run | [`.github/workflows/ci.yml`](.github/workflows/ci.yml), [`.github/workflows/cd.yml`](.github/workflows/cd.yml), [`deploy/cloudrun/deploy.sh`](deploy/cloudrun/deploy.sh) |
+| Live service | the [Try it live](#try-it-live) section |
+
 ## Where things are
 
 | Path | What |
@@ -480,7 +533,8 @@ uv run pytest
 | [`src/nn_service/`](src/nn_service/) | Job service: Redis queue, worker, job API |
 | [`tests/`](tests/) | pytest suite, [`tests/integration/`](tests/integration/), [`tests/load/`](tests/load/) |
 | [`Dockerfile`](Dockerfile) | Multi-stage build: `serve`, `trainer` and `nn-serve` targets |
-| [`docker-compose.yml`](docker-compose.yml) | `serve`, `train` and `nn` profiles |
+| [`docker-compose.yml`](docker-compose.yml) | `serve`, `train` and `nn` profiles on one network; api settings in [`deploy/compose/api.env`](deploy/compose/api.env) |
+| [`deploy/RUNBOOK.md`](deploy/RUNBOOK.md) | Docker and kubectl operations with measured output: build time, image size, stop vs kill, exec, cp, port-forward, teardown |
 | [`deploy/k8s/`](deploy/k8s/) | Kustomize base plus `dev` / `prod` overlays, operations scripts |
 | [`deploy/cloudrun/deploy.sh`](deploy/cloudrun/deploy.sh) | Cloud Run deploy: tagged revision with no traffic |
 | [`deploy/model-version`](deploy/model-version) | Registry version that serves in production |
@@ -493,7 +547,7 @@ uv run pytest
   the bundle; a person uploads it and bumps `deploy/model-version`.
 - **No Redis on Cloud Run** (cost and networking). The cache is shown in
   compose and on kind.
-- **The scoring image is 855 MB** (219 MB compressed). Every cold start pays for it. It was
+- **The scoring image is 857 MB** (219 MB compressed). Every cold start pays for it. It was
   measured, not slimmed.
 - The Kubernetes `prod` overlay is declared and smoke-tested, not load-tested.
   Load numbers come from a single laptop.

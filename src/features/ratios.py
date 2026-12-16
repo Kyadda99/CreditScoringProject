@@ -26,6 +26,13 @@ BUREAU_INQUIRY_COLUMNS: tuple[str, ...] = (
     "AMT_REQ_CREDIT_BUREAU_YEAR",
 )
 
+BUREAU_INQUIRY_LAST_MONTH: tuple[str, ...] = (
+    "AMT_REQ_CREDIT_BUREAU_HOUR",
+    "AMT_REQ_CREDIT_BUREAU_DAY",
+    "AMT_REQ_CREDIT_BUREAU_WEEK",
+    "AMT_REQ_CREDIT_BUREAU_MON",
+)
+
 EXT_SOURCE_COLUMNS: tuple[str, ...] = ("EXT_SOURCE_1", "EXT_SOURCE_2", "EXT_SOURCE_3")
 
 
@@ -112,6 +119,20 @@ def bureau_inquiry_total(frame: pd.DataFrame) -> pd.Series:
     return pd.concat(columns, axis=1).sum(axis=1, min_count=1)
 
 
+def bureau_inquiry_recent_share(frame: pd.DataFrame) -> pd.Series:
+    """Share of the year's bureau inquiries made in the last month.
+
+    The six windows do not overlap, so HOUR + DAY + WEEK + MON over all six is
+    the part of the last year's inquiries that came in the month before the
+    application. No inquiries, or all six missing, gives NaN.
+    """
+    recent = [_numeric_column(frame, name) for name in BUREAU_INQUIRY_LAST_MONTH]
+    return _safe_divide(
+        pd.concat(recent, axis=1).sum(axis=1, min_count=1),
+        bureau_inquiry_total(frame),
+    )
+
+
 def ext_source_mean(frame: pd.DataFrame) -> pd.Series:
     """Mean of the three external scores, over the available values."""
     columns = [_numeric_column(frame, name) for name in EXT_SOURCE_COLUMNS]
@@ -130,6 +151,7 @@ def ext_source_count(frame: pd.DataFrame) -> pd.Series:
 
 RATIO_FUNCTIONS: dict[str, Callable[[pd.DataFrame], pd.Series]] = {
     "ANNUITY_INCOME_RATIO": annuity_income_ratio,
+    "BUREAU_INQUIRY_RECENT_SHARE": bureau_inquiry_recent_share,
     "BUREAU_INQUIRY_TOTAL": bureau_inquiry_total,
     "CREDIT_INCOME_RATIO": credit_income_ratio,
     "CREDIT_TERM": credit_term,

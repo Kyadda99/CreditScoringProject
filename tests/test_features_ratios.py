@@ -7,8 +7,10 @@ import pandas as pd
 import pytest
 
 from features.ratios import (
+    BUREAU_INQUIRY_COLUMNS,
     RATIO_FUNCTIONS,
     annuity_income_ratio,
+    bureau_inquiry_recent_share,
     bureau_inquiry_total,
     credit_income_ratio,
     credit_term,
@@ -81,6 +83,53 @@ def test_bureau_inquiry_total_is_nan_when_all_six_are_missing() -> None:
     """A sum of all-missing is missing, not zero, or "unknown" poses as "zero"."""
     frame = pd.DataFrame({"AMT_REQ_CREDIT_BUREAU_DAY": [np.nan]}, index=[0])
     assert np.isnan(bureau_inquiry_total(frame).iloc[0])
+
+
+def _inquiries(*counts: float) -> pd.DataFrame:
+    """One row over the six windows, HOUR first and YEAR last."""
+    return pd.DataFrame(
+        {name: [n] for name, n in zip(BUREAU_INQUIRY_COLUMNS, counts, strict=True)}
+    )
+
+
+def test_recent_share_is_last_month_over_the_year() -> None:
+    frame = _inquiries(0.0, 0.0, 1.0, 1.0, 1.0, 1.0)
+    assert bureau_inquiry_recent_share(frame).iloc[0] == pytest.approx(0.5)
+
+
+def test_recent_share_is_zero_when_only_older_windows_have_inquiries() -> None:
+    frame = _inquiries(0.0, 0.0, 0.0, 0.0, 2.0, 3.0)
+    assert bureau_inquiry_recent_share(frame).iloc[0] == 0.0
+
+
+@pytest.mark.parametrize(
+    ("window", "share"),
+    [
+        ("AMT_REQ_CREDIT_BUREAU_HOUR", 1.0),
+        ("AMT_REQ_CREDIT_BUREAU_DAY", 1.0),
+        ("AMT_REQ_CREDIT_BUREAU_WEEK", 1.0),
+        ("AMT_REQ_CREDIT_BUREAU_MON", 1.0),
+        ("AMT_REQ_CREDIT_BUREAU_QRT", 0.0),
+        ("AMT_REQ_CREDIT_BUREAU_YEAR", 0.0),
+    ],
+)
+def test_recent_share_counts_only_the_last_month_windows(
+    window: str, share: float
+) -> None:
+    """Keyed by name: a reordered column tuple must not move a window."""
+    frame = pd.DataFrame({name: [0.0] for name in sorted(BUREAU_INQUIRY_COLUMNS)})
+    frame[window] = 2.0
+    assert bureau_inquiry_recent_share(frame).iloc[0] == share
+
+
+def test_recent_share_is_nan_with_no_inquiries() -> None:
+    frame = _inquiries(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    assert np.isnan(bureau_inquiry_recent_share(frame).iloc[0])
+
+
+def test_recent_share_is_nan_when_all_six_are_missing() -> None:
+    frame = _inquiries(*[np.nan] * 6)
+    assert np.isnan(bureau_inquiry_recent_share(frame).iloc[0])
 
 
 def test_ext_source_mean_ignores_missing() -> None:

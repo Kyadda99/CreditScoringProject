@@ -108,3 +108,25 @@ def test_readme_results_have_no_model_scored_at_half() -> None:
 
 def test_readme_results_say_each_model_has_its_own_threshold() -> None:
     assert "its own out-of-fold threshold" in _results_section()
+
+
+CREDENTIALS = (
+    "Budowanie modeli uczenia maszynowego",
+    "Budowanie modeli z wykorzystaniem sieci neuronowych",
+    "Implementacja systemow AI",
+    "Wdrazanie modeli AI",
+)
+
+
+def _section(text: str, heading: str) -> str:
+    start = text.index(heading)
+    end = text.find("\n## ", start + 1)
+    return text[start : end if end != -1 else len(text)]
+
+
+def test_readme_maps_each_credential_to_evidence() -> None:
+    evidence = _section(_readme(), "\n## Evidence by credential")
+    for name in CREDENTIALS:
+        assert f"\n### {name}" in evidence, name
+        subsection = _section(evidence, f"\n### {name}").split("\n### ")[1]
+        assert LINK.search(subsection), f"{name} links to no repository file"

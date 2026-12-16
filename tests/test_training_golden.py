@@ -7,8 +7,10 @@ exactly what it computed when these values were recorded. A typo in a
 hyperparameter or a reordered pipeline step fails this test in CI, without the
 real data.
 
-Values recorded 2026-09-28 from working code. If the model configuration is
-changed deliberately, update them and record the change.
+Values recorded 2026-09-28 from working code, and re-recorded 2026-12-16
+when BUREAU_INQUIRY_RECENT_SHARE joined the engineered features. If the
+model configuration is changed deliberately, update them and record the
+change.
 """
 
 from __future__ import annotations
@@ -21,9 +23,9 @@ from preprocessor import Preprocessor
 from test_characterisation import synthetic_frame
 from trainer import ModelTrainer
 
-GOLDEN_ROC_AUC = 0.4486863711001642
-GOLDEN_PR_AUC = 0.5501484701972957
-GOLDEN_THRESHOLD = 0.01408308558166027
+GOLDEN_ROC_AUC = 0.47865353037766833
+GOLDEN_PR_AUC = 0.587056883164724
+GOLDEN_THRESHOLD = 0.012173582799732685
 
 ROWS = 400
 TRAIN_ROWS = 300
