@@ -13,8 +13,14 @@ import hashlib
 import pytest
 from PIL import Image
 
-from config import DOCUMENTS_DIR
-from nn.documents_data import DOCUMENT_CLASSES, PREPROCESS_SIZE, count_documents
+from config import DOCUMENTS_DIR, RVL_CDIP_DIR
+from download_data import sha256_file
+from nn.documents_data import (
+    DOCUMENT_CLASSES,
+    PARQUET_FILES,
+    PREPROCESS_SIZE,
+    count_documents,
+)
 
 RECORDED_PER_CLASS = {"train": 385, "val": 99, "test": 100}
 EXPECTED_TEST_SET_SHA256 = (
@@ -56,3 +62,9 @@ def test_test_split_has_not_drifted() -> None:
         "If this is intentional, write it into EXPECTED_TEST_SET_SHA256 "
         "and record why."
     )
+
+
+@pytest.mark.requires_data(*(RVL_CDIP_DIR / name for name in PARQUET_FILES))
+@pytest.mark.parametrize("name", sorted(PARQUET_FILES))
+def test_parquet_files_match_the_pinned_hashes(name: str) -> None:
+    assert sha256_file(RVL_CDIP_DIR / name) == PARQUET_FILES[name]

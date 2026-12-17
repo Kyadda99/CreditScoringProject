@@ -11,6 +11,10 @@ on:
         description: Point the tagged-revision smoke test at a missing path
         type: boolean
         default: false
+      force_public_smoke_failure:
+        description: Point the public smoke test at a missing path after the traffic move
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -30,6 +34,11 @@ jobs:
           && github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # Deployments to this environment are limited to `main` in the repository
+    # settings.
+    environment:
+      name: production
+      url: ${{ steps.public.outputs.url }}
     env:
       REGION: europe-central2
       SERVICE: credit-scoring-api
@@ -88,12 +97,23 @@ jobs:
         run: deploy/cloudrun/deploy.sh "${IMAGE_REPO}:${SHA}" "sha-${SHA::7}" >> "$GITHUB_OUTPUT"
 
       - name: Smoke-test the tagged revision
+        id: tagged
         env:
           TAG_URL: ${{ steps.deploy.outputs.url }}
           SUFFIX: ${{ inputs.force_smoke_failure && '/force-failure' || '' }}
         run: deploy/k8s/smoke.sh "${TAG_URL}${SUFFIX}"
 
+      - name: Record the serving revisions
+        id: previous
+        env:
+          CS_GCP_REGION: ${{ env.REGION }}
+          CS_RUN_SERVICE: ${{ env.SERVICE }}
+        run: |
+          revisions="$(deploy/cloudrun/traffic.sh serving)"
+          echo "revisions=$revisions" >> "$GITHUB_OUTPUT"
+
       - name: Move traffic to the revision
+        id: traffic
         env:
           REVISION: ${{ steps.deploy.outputs.revision }}
         run: >-
@@ -101,10 +121,52 @@ jobs:
           --to-revisions "${REVISION}=100"
 
       - name: Smoke-test the public URL
+        id: public
+        env:
+          SUFFIX: ${{ inputs.force_public_smoke_failure && '/force-failure' || '' }}
         run: |
           url="$(gcloud run services describe "$SERVICE" --region "$REGION" --format='value(status.url)')"
-          deploy/k8s/smoke.sh "$url"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          deploy/k8s/smoke.sh "${url}${SUFFIX}"
+
+      - name: Roll traffic back
+        id: rollback
+        if: failure() && steps.traffic.outcome == 'success' && steps.public.outcome == 'failure'
+        env:
+          PREVIOUS: ${{ steps.previous.outputs.revisions }}
+          REVISION: ${{ steps.deploy.outputs.revision }}
+        run: |
+          # A first deploy creates the service with the new revision at 100%.
+          if [ -z "$PREVIOUS" ] || [ "$PREVIOUS" = "${REVISION}=100" ]; then
+            echo "::warning::no previous revision recorded; nothing to roll back to"
+            exit 0
+          fi
+          gcloud run services update-traffic "$SERVICE" --region "$REGION" --to-revisions "$PREVIOUS"
 
       - name: Traffic split
         if: always() && steps.auth.outcome == 'success'
         run: gcloud run services describe "$SERVICE" --region "$REGION" --format='yaml(status.traffic)'
+
+      - name: Summary
+        if: always()
+        env:
+          REVISION: ${{ steps.deploy.outputs.revision }}
+          PREVIOUS: ${{ steps.previous.outputs.revisions }}
+          TAGGED: ${{ steps.tagged.outcome }}
+          TRAFFIC: ${{ steps.traffic.outcome }}
+          PUBLIC: ${{ steps.public.outcome }}
+          ROLLBACK: ${{ steps.rollback.outcome }}
+        run: |
+          {
+            echo "### Cloud Run deploy"
+            echo "| | |"
+            echo "|---|---|"
+            echo "| image | \`${IMAGE_REPO}:${SHA}\` |"
+            echo "| model version | $(tr -d '[:space:]' < deploy/model-version) |"
+            echo "| new revision | ${REVISION:-none} |"
+            echo "| serving before | ${PREVIOUS:-none} |"
+            echo "| tagged smoke test | ${TAGGED:-skipped} |"
+            echo "| traffic move | ${TRAFFIC:-skipped} |"
+            echo "| public smoke test | ${PUBLIC:-skipped} |"
+            echo "| rollback | ${ROLLBACK:-skipped} |"
+          } >> "$GITHUB_STEP_SUMMARY"

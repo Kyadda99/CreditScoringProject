@@ -130,3 +130,10 @@ def test_readme_maps_each_credential_to_evidence() -> None:
         assert f"\n### {name}" in evidence, name
         subsection = _section(evidence, f"\n### {name}").split("\n### ")[1]
         assert LINK.search(subsection), f"{name} links to no repository file"
+
+
+def test_readme_states_promotion_rules() -> None:
+    rules = _section(_readme(), "\n## Environments and promotion")
+    for needle in ("`dev`", "`production`", "`main`", "deploy/model-version"):
+        assert needle in rules, needle
+    assert "rolls traffic back" in rules

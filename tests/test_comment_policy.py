@@ -35,6 +35,7 @@ DISCOVERY_GLOBS = (
     ".env.example",
     "src/**/*.py",
     "tests/**/*.py",
+    "scripts/*.py",
     ".github/**/*.yml",
     "notebooks/*.ipynb",
     # The deployment tree carries as much hand-written explanation as the

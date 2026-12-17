@@ -56,3 +56,10 @@ def test_runbook_stack_sequence_builds_what_the_ci_overlay_runs() -> None:
     text = _text()
     assert "-t credit-scoring/api:ci" in text
     assert "export CS_MODEL_DIR=" in text
+
+
+def test_runbook_documents_manual_rollback() -> None:
+    text = _text()
+    assert "gcloud run services update-traffic" in text
+    assert "--to-revisions" in text
+    assert "gcloud run revisions list" in text

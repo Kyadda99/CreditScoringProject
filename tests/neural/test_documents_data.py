@@ -219,13 +219,16 @@ def test_an_image_with_conflicting_labels_is_dropped_everywhere(
         )
 
 
+ABC_SHA256 = hashlib.sha256(b"abc").hexdigest()
+
+
 def test_download_skips_files_already_present(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def _no_network(*_args: object, **_kwargs: object) -> None:
         raise AssertionError("network used")
 
-    monkeypatch.setattr(documents_data, "PARQUET_FILES", {"a.parquet": 3})
+    monkeypatch.setattr(documents_data, "PARQUET_FILES", {"a.parquet": ABC_SHA256})
     (tmp_path / "a.parquet").write_bytes(b"abc")
     monkeypatch.setattr(documents_data.urllib.request, "urlopen", _no_network)
     assert documents_data.download(tmp_path) == tmp_path
@@ -280,7 +283,7 @@ def test_class_to_index_follows_the_label_order() -> None:
 def test_download_rejects_parquet_files_from_another_revision(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(documents_data, "PARQUET_FILES", {"a.parquet": 3})
+    monkeypatch.setattr(documents_data, "PARQUET_FILES", {"a.parquet": ABC_SHA256})
     (tmp_path / "a.parquet").write_bytes(b"abc")
     (tmp_path / "train-old.parquet").write_bytes(b"x")
     with pytest.raises(ValueError, match="train-old.parquet"):
@@ -296,7 +299,45 @@ def test_download_sets_a_timeout(
         seen.update(kwargs)
         return io.BytesIO(b"abc")
 
-    monkeypatch.setattr(documents_data, "PARQUET_FILES", {"a.parquet": 3})
+    monkeypatch.setattr(documents_data, "PARQUET_FILES", {"a.parquet": ABC_SHA256})
     monkeypatch.setattr(documents_data.urllib.request, "urlopen", _urlopen)
     documents_data.download(tmp_path)
     assert seen.get("timeout")
+
+
+def test_download_rejects_a_wrong_hash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(documents_data, "PARQUET_FILES", {"a.parquet": ABC_SHA256})
+    monkeypatch.setattr(
+        documents_data.urllib.request,
+        "urlopen",
+        lambda *_a, **_k: io.BytesIO(b"xyz"),
+    )
+    with pytest.raises(OSError, match="a.parquet: expected sha256"):
+        documents_data.download(tmp_path)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_download_fetches_a_present_file_with_the_wrong_hash_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fetched: list[str] = []
+
+    def _urlopen(url: str, **_kwargs: object) -> io.BytesIO:
+        fetched.append(url)
+        return io.BytesIO(b"abc")
+
+    monkeypatch.setattr(documents_data, "PARQUET_FILES", {"a.parquet": ABC_SHA256})
+    monkeypatch.setattr(documents_data.urllib.request, "urlopen", _urlopen)
+    (tmp_path / "a.parquet").write_bytes(b"abd")
+    documents_data.download(tmp_path)
+    assert len(fetched) == 1
+    assert (tmp_path / "a.parquet").read_bytes() == b"abc"
+
+
+def test_pinned_files_carry_sha256_digests() -> None:
+    for digest in documents_data.PARQUET_FILES.values():
+        assert isinstance(digest, str)
+        assert len(digest) == 64
+        int(digest, 16)

@@ -16,6 +16,7 @@ Usage:
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import shutil
@@ -33,6 +34,10 @@ COMPETITION = "home-credit-default-risk"
 FILENAME = "application_train.csv"
 DEST_DIR = RAW_DATA_DIR
 DEST = DEST_DIR / FILENAME
+# Competition files carry no version number, so the content hash is the pin.
+APPLICATION_TRAIN_SHA256 = (
+    "52e96b895b1112e1c853f670e58372719c8441c5ed1c57ac2f7fad559d784f5f"
+)
 
 CREDENTIALS_HINT = (
     "Check credentials: KAGGLE_API_TOKEN, or the pair "
@@ -42,6 +47,47 @@ RULES_HINT = (
     "Also check that the competition rules were accepted in a browser, "
     "without which the API returns 403 even with valid keys."
 )
+
+
+def sha256_file(path: Path, chunk: int = 1024**2) -> str:
+    """SHA-256 of a file, read in chunks.
+
+    Args:
+        path: File to hash.
+        chunk: Bytes read per step.
+
+    Returns:
+        The hex digest.
+    """
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while block := handle.read(chunk):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def verify_sha256(path: Path, expected: str) -> None:
+    """Check a file against its pinned SHA-256.
+
+    Args:
+        path: File to check.
+        expected: Pinned hex digest.
+
+    Raises:
+        ValueError: When the digests differ.
+    """
+    actual = sha256_file(path)
+    if actual != expected:
+        raise ValueError(f"{path.name}: expected sha256 {expected}, got {actual}")
+
+
+def _verified(path: Path) -> bool:
+    try:
+        verify_sha256(path, APPLICATION_TRAIN_SHA256)
+    except ValueError as exc:
+        logger.error("%s", exc)
+        return False
+    return True
 
 
 def kaggle_download(
@@ -138,6 +184,9 @@ def download() -> Path:
     # saved a ZIP under a .csv name, and exists() then treated the corrupt file
     # as ready data and skipped the download on every later run.
     if DEST.exists() and not zipfile.is_zipfile(DEST):
+        if not _verified(DEST):
+            logger.error("Delete %s and run the download again.", DEST)
+            raise SystemExit(1)
         size_mb = DEST.stat().st_size / 1024**2
         logger.info(
             "File already exists: %s (%.1f MB); skipping download.", DEST, size_mb
@@ -151,7 +200,12 @@ def download() -> Path:
     cached = kaggle_download(COMPETITION, FILENAME, competition=True, hint=RULES_HINT)
 
     DEST_DIR.mkdir(parents=True, exist_ok=True)
-    _materialise(cached, DEST)
+    partial = DEST.with_suffix(".part")
+    _materialise(cached, partial)
+    if not _verified(partial):
+        partial.unlink()
+        raise SystemExit(1)
+    partial.replace(DEST)
     size_mb = DEST.stat().st_size / 1024**2
     logger.info("Saved %s (%.1f MB).", DEST, size_mb)
     return DEST

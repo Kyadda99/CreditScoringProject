@@ -13,8 +13,15 @@ import hashlib
 import pandas as pd
 import pytest
 
-from config import DESCRIPTIONS_PATH
-from nn.text_data import load_descriptions, split_frame
+from config import DESCRIPTIONS_PATH, LENDING_CLUB_DIR
+from download_data import sha256_file
+from nn.text_data import (
+    KAGGLE_DATASET,
+    KAGGLE_FILE,
+    KAGGLE_FILE_SHA256,
+    load_descriptions,
+    split_frame,
+)
 
 RECORDED_CLASSES = {
     "debt_consolidation": 64351,
@@ -94,3 +101,21 @@ def test_test_split_has_not_drifted(splits: dict[str, pd.DataFrame]) -> None:
         "If this is intentional, write it into EXPECTED_TEST_SET_SHA256 "
         "and record why."
     )
+
+
+LENDING_CLUB_RAW = (
+    LENDING_CLUB_DIR
+    / "kagglehub"
+    / "datasets"
+    / "wordsforthewise"
+    / "lending-club"
+    / "versions"
+    / "3"
+    / KAGGLE_FILE
+)
+
+
+@pytest.mark.requires_data(LENDING_CLUB_RAW)
+def test_raw_file_matches_the_pinned_version_and_hash() -> None:
+    assert KAGGLE_DATASET.endswith("/versions/3")
+    assert sha256_file(LENDING_CLUB_RAW) == KAGGLE_FILE_SHA256

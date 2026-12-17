@@ -194,7 +194,7 @@ flowchart LR
     B --> DC[docker-compose<br/>api + Redis]
     B --> KD[kind cluster<br/>Kustomize dev/prod, HPA, Ingress, Redis]
     subgraph GH[GitHub Actions]
-        CI[CI: lint + tests, image build,<br/>compose integration, kind + Locust] --> CD[CD: WIF login, tagged revision,<br/>smoke test, move traffic]
+        CI[CI: lint + tests + coverage, audit, image build,<br/>compose integration, kind + Locust] --> CD[CD: WIF login, tagged revision,<br/>smoke test, move traffic, rollback]
     end
     CD --> CR
 ```
@@ -210,6 +210,25 @@ flowchart LR
 - **The image is model-free.** The model arrives on a volume: a named volume
   in compose, `hostPath` on kind, a Cloud Storage mount on Cloud Run.
   `deploy/model-version` selects which registry version serves.
+
+## Environments and promotion
+
+| Environment | What runs there | What reaches it | When |
+|---|---|---|---|
+| `dev` | An ephemeral kind cluster in CI: the `dev` overlay, the synthetic model, a smoke test and a Locust gate | Every push to `main` or `phase-*`, and every pull request to `main` | After the lint, unit-test and image-build jobs pass |
+| `prod` overlay | The Kubernetes `prod` overlay, rendered and checked by the manifest tests | Applied by hand ([`deploy/RUNBOOK.md`](deploy/RUNBOOK.md)); no pipeline deploys it | On request |
+| `production` | Cloud Run, the live service | Only the tip of `main`, after the whole CI run is green, the blocking dependency audit included | Automatically, through the GitHub environment `production`, which accepts deployments from `main` only |
+
+A production deploy runs in this order: a tagged revision with no traffic, a
+smoke test of that revision, the traffic move, a smoke test of the public URL.
+If the last one fails, CD rolls traffic back to the revisions that served
+before the move. The manual command is in the runbook.
+
+The model is promoted separately from the code. A version gets the
+`@production` alias in the MLflow registry. Its bundle is uploaded to
+`gs://<bucket>/<version>/pipeline.joblib`, and `deploy/model-version` is set
+to that version and committed. CD refuses to deploy a version whose bundle is
+not in the bucket.
 
 ## Run it locally
 
@@ -458,6 +477,14 @@ uv run pytest
 
 - Unit tests, Kubernetes manifest tests rendered from the overlays, and
   workflow tests for CI and CD.
+- Coverage, measured in CI (`--cov`, configured in `pyproject.toml`): 95% of
+  `src/` lines (94% with branches) on 2026-12-16, measured locally with the
+  datasets present; CI runs without them, so its figure is lower. The least
+  covered modules are `lr_search.py` (70% of lines), `train.py` (71%),
+  `nn/tabular_comparison.py` (79%), `tune.py` (79%) and `flows.py` (81%).
+  The gaps are mostly the command-line entry points and the paths that need
+  Kaggle or a long MLflow run; the work they call is tested directly. Each CI
+  run puts its line figure in the job summary.
 - Tests marked `requires_data` skip when the dataset they need is not
   downloaded. `integration` tests skip when no stack is running. So a fresh
   clone passes with no data and no model.
@@ -520,6 +547,8 @@ Where each of the four micro-credentials is shown in this repository.
 | Kubernetes: namespaces, limits, probes, HPA, Service, Ingress | [`deploy/k8s/`](deploy/k8s/), [`deploy/kind/`](deploy/kind/) |
 | Load tests | [`tests/load/`](tests/load/) |
 | CI and a separate CD to Cloud Run | [`.github/workflows/ci.yml`](.github/workflows/ci.yml), [`.github/workflows/cd.yml`](.github/workflows/cd.yml), [`deploy/cloudrun/deploy.sh`](deploy/cloudrun/deploy.sh) |
+| Dependency audit, coverage, a summary from every CI and CD job | [`.github/workflows/ci.yml`](.github/workflows/ci.yml), [`scripts/ci_summary.py`](scripts/ci_summary.py) |
+| Environments, promotion rules, rollback after a failed smoke test | the [Environments and promotion](#environments-and-promotion) section, [`deploy/cloudrun/traffic.sh`](deploy/cloudrun/traffic.sh) |
 | Live service | the [Try it live](#try-it-live) section |
 
 ## Where things are
@@ -544,7 +573,8 @@ Where each of the four micro-credentials is shown in this repository.
 ## Known limitations
 
 - **The model upload to Cloud Storage is manual.** The training flow exports
-  the bundle; a person uploads it and bumps `deploy/model-version`.
+  the bundle; a person uploads it and bumps `deploy/model-version`. CD
+  checks that the bundle is in the bucket before it deploys.
 - **No Redis on Cloud Run** (cost and networking). The cache is shown in
   compose and on kind.
 - **The scoring image is 857 MB** (219 MB compressed). Every cold start pays for it. It was
@@ -552,7 +582,8 @@ Where each of the four micro-credentials is shown in this repository.
 - The Kubernetes `prod` overlay is declared and smoke-tested, not load-tested.
   Load numbers come from a single laptop.
 - Running CD by hand (`workflow_dispatch`) skips the green-CI check. The
-  tip-of-`main` guard and the smoke gate still apply.
+  tip-of-`main` guard, the `production` environment's branch rule and the
+  smoke gates still apply.
 - **Both neural-network tasks are learning exercises.** A real application
   form already records the loan purpose and the document type, so a bank
   would not predict them.

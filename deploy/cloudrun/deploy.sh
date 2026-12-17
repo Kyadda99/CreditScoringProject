@@ -4,7 +4,8 @@
 # Usage: deploy/cloudrun/deploy.sh IMAGE TAG
 #
 # Required env: CS_GCP_REGION, CS_RUN_SERVICE, CS_RUNTIME_SA, CS_MODEL_BUCKET.
-# CS_MODEL_VERSION_FILE overrides deploy/model-version.
+# CS_MODEL_VERSION_FILE overrides deploy/model-version. The bundle for that
+# version must already be in the bucket; a missing one stops the deploy.
 #
 # An existing service gets a new revision with no traffic, reachable only at
 # its tag URL. A missing service is created public and takes the traffic.
@@ -34,6 +35,12 @@ VERSION_FILE="${CS_MODEL_VERSION_FILE:-$HERE/../model-version}"
 VERSION="$(tr -d '[:space:]' < "$VERSION_FILE")"
 if ! [[ "$VERSION" =~ ^[1-9][0-9]*$ ]]; then
   echo "model version in $VERSION_FILE is not a registry version: '$VERSION'" >&2
+  exit 1
+fi
+
+MODEL_OBJECT="gs://$CS_MODEL_BUCKET/$VERSION/pipeline.joblib"
+if ! gcloud storage objects describe "$MODEL_OBJECT" --format='value(name)' >/dev/null; then
+  echo "model bundle $MODEL_OBJECT not found; upload it before deploying" >&2
   exit 1
 fi
 

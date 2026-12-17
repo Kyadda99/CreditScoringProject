@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -143,3 +144,163 @@ def test_kind_job_parks_the_nn_workloads_it_has_no_bundles_for(
     assert "--replicas=0" in park["run"]
     assert "deployment/nn-api" in park["run"]
     assert "deployment/nn-worker" in park["run"]
+
+
+def _audit_job() -> dict[str, Any]:
+    return _load(WORKFLOW)["jobs"]["audit"]
+
+
+def _step_by_id(job: dict[str, Any], step_id: str) -> dict[str, Any]:
+    matches = [s for s in job["steps"] if s.get("id") == step_id]
+    assert matches, f"no step with id {step_id!r}"
+    return matches[0]
+
+
+def test_image_audit_excludes_every_dependency_group() -> None:
+    """The image installs no group, so every group must be excluded by name."""
+    pyproject = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text("utf-8"))
+    groups = set(pyproject["dependency-groups"])
+    command = _step_by_id(_audit_job(), "image")["run"]
+    assert set(re.findall(r"--no-group (\S+)", command)) == groups
+    assert "uv audit" in command
+    assert "--locked" in command
+    assert "--python-platform x86_64-unknown-linux-gnu" in command
+
+
+def test_image_audit_fails_the_job() -> None:
+    step = _step_by_id(_audit_job(), "image")
+    assert not step.get("continue-on-error", False)
+    assert step.get("shell") == "bash"
+
+
+def test_all_groups_audit_only_reports() -> None:
+    step = _step_by_id(_audit_job(), "all")
+    assert step.get("continue-on-error") is True
+    assert "uv audit" in step["run"]
+    assert "--no-group" not in step["run"]
+
+
+def test_audit_pins_a_uv_that_has_audit() -> None:
+    (setup,) = [
+        s for s in _audit_job()["steps"] if "astral-sh/setup-uv" in s.get("uses", "")
+    ]
+    assert setup["with"]["version"] == "0.11.14"
+
+
+def test_audit_job_writes_a_summary() -> None:
+    last = _audit_job()["steps"][-1]
+    assert last.get("if") == "always()"
+    assert "GITHUB_STEP_SUMMARY" in last["run"]
+    assert "ci_summary.py audit" in last["run"]
+
+
+def _pyproject() -> dict[str, Any]:
+    return tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text("utf-8"))
+
+
+def _unit_job() -> dict[str, Any]:
+    return _load(WORKFLOW)["jobs"]["lint-and-test"]
+
+
+def test_unit_tests_measure_coverage_of_src() -> None:
+    command = _step_by_id(_unit_job(), "pytest")["run"]
+    assert "--cov" in command
+    assert "--cov-report=xml:coverage.xml" in command
+    assert "--junitxml=junit-unit.xml" in command
+    assert _pyproject()["tool"]["coverage"]["run"]["source"] == ["src"]
+
+
+def test_coverage_stays_out_of_local_addopts() -> None:
+    addopts = _pyproject()["tool"]["pytest"]["ini_options"]["addopts"]
+    assert "--cov" not in addopts
+
+
+def test_lint_and_test_writes_a_summary_after_failure() -> None:
+    summaries = [
+        s
+        for s in _unit_job()["steps"]
+        if s.get("if") == "always()" and "GITHUB_STEP_SUMMARY" in s.get("run", "")
+    ]
+    assert len(summaries) == 1
+    step = str(summaries[0])
+    for needle in (
+        "steps.ruff.outcome",
+        "steps.black.outcome",
+        "junit-unit.xml",
+        "coverage.xml",
+    ):
+        assert needle in step
+
+
+def test_lint_and_test_keeps_its_reports() -> None:
+    (upload,) = [
+        s
+        for s in _unit_job()["steps"]
+        if "actions/upload-artifact" in s.get("uses", "")
+    ]
+    assert upload.get("if") == "always()"
+    assert "junit-unit.xml" in upload["with"]["path"]
+    assert "coverage.xml" in upload["with"]["path"]
+
+
+@pytest.mark.parametrize(
+    "job", ["lint-and-test", "audit", "build", "integration", "kind"]
+)
+def test_every_ci_job_writes_a_summary_even_after_failure(job: str) -> None:
+    steps = _load(WORKFLOW)["jobs"][job]["steps"]
+    assert any(
+        s.get("if") == "always()" and "GITHUB_STEP_SUMMARY" in s.get("run", "")
+        for s in steps
+    )
+
+
+def test_ci_has_exactly_the_summarised_jobs() -> None:
+    assert set(_load(WORKFLOW)["jobs"]) == {
+        "lint-and-test",
+        "audit",
+        "build",
+        "integration",
+        "kind",
+    }
+
+
+def test_kind_job_deploys_to_the_dev_environment(kind_job: dict[str, Any]) -> None:
+    environment = kind_job["environment"]
+    name = environment["name"] if isinstance(environment, dict) else environment
+    assert name == "dev"
+
+
+def _summary(job: dict[str, Any]) -> str:
+    (step,) = [
+        s
+        for s in job["steps"]
+        if s.get("if") == "always()" and "GITHUB_STEP_SUMMARY" in s.get("run", "")
+    ]
+    return str(step)
+
+
+def test_kind_summary_reports_smoke_and_load(kind_job: dict[str, Any]) -> None:
+    summary = _summary(kind_job)
+    assert "steps.smoke.outcome" in summary
+    assert "locust-ci_stats.csv" in summary
+    assert _step(kind_job, "Smoke test").get("id") == "smoke"
+
+
+def test_integration_tests_write_junit() -> None:
+    job = _load(WORKFLOW)["jobs"]["integration"]
+    assert "--junitxml=junit-integration.xml" in _step(job, "Integration tests")["run"]
+    assert "junit-integration.xml" in _summary(job)
+
+
+def test_build_summary_reports_both_images() -> None:
+    build = _load(WORKFLOW)["jobs"]["build"]
+    summary = _summary(build)
+    for step_id in ("serve", "nn"):
+        assert f"steps.{step_id}.outputs.imageid" in summary
+        assert f"steps.{step_id}.outcome" in summary
+
+
+@pytest.mark.parametrize("step_id", ["image", "all"])
+def test_audit_report_keeps_the_result_line(step_id: str) -> None:
+    """`uv audit` prints its `Found ...` line on stderr."""
+    assert "2>&1 | tee" in _step_by_id(_audit_job(), step_id)["run"]

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 import pandas as pd
 import pytest
 
+from nn import text_data
 from nn.text_data import (
     MIN_CLASS_COUNT,
     OTHER_LABEL,
@@ -193,3 +195,33 @@ def test_split_resets_the_index() -> None:
 @pytest.mark.parametrize("raw", ["", "   ", "<br>"])
 def test_clean_of_blank_input_is_empty(raw: str) -> None:
     assert clean_description(raw) == ""
+
+
+def test_lending_club_handle_pins_a_version() -> None:
+    assert text_data.KAGGLE_DATASET == "wordsforthewise/lending-club/versions/3"
+    assert len(text_data.KAGGLE_FILE_SHA256) == 64
+
+
+def test_text_download_verifies_the_raw_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cached = _write_csv(tmp_path / "raw.csv", [("a text", "car")])
+    monkeypatch.setattr(text_data, "kaggle_download", lambda *a, **k: cached)
+    monkeypatch.setattr(text_data, "KAGGLE_FILE_SHA256", "0" * 64)
+    dest = tmp_path / "out" / "descriptions.csv"
+    with pytest.raises(ValueError, match="expected sha256"):
+        text_data.download(dest)
+    assert not dest.exists()
+
+
+def test_text_download_reads_a_raw_file_with_the_pinned_hash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cached = _write_csv(tmp_path / "raw.csv", [("a text", "car")])
+    monkeypatch.setattr(text_data, "kaggle_download", lambda *a, **k: cached)
+    monkeypatch.setattr(
+        text_data, "KAGGLE_FILE_SHA256", hashlib.sha256(cached.read_bytes()).hexdigest()
+    )
+    dest = tmp_path / "out" / "descriptions.csv"
+    assert text_data.download(dest) == dest
+    assert dest.exists()

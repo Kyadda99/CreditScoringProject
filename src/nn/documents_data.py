@@ -24,6 +24,7 @@ import numpy as np
 from PIL import Image
 
 from config import DOCUMENTS_DIR, RANDOM_STATE, RVL_CDIP_DIR
+from download_data import sha256_file
 from nn.image_model import PREPROCESS_SIZE, resize_short_side
 
 logger = logging.getLogger(__name__)
@@ -31,11 +32,19 @@ logger = logging.getLogger(__name__)
 HF_REPOSITORY = "jinhybr/rvl_cdip_400_train_val_test"
 # Pinned so a later push to the mirror cannot change the data silently.
 HF_REVISION = "13462a42e3375e80a9bd46a64c58e1bcaba77874"
-PARQUET_FILES: dict[str, int] = {
-    "train-00000-of-00002-fdc52038be08b4c4.parquet": 373_855_204,
-    "train-00001-of-00002-f58eaf6bb83fd3ad.parquet": 361_181_648,
-    "validation-00000-of-00001-9d1404b06c7fb129.parquet": 180_034_202,
-    "test-00000-of-00001-f6660aa778291464.parquet": 186_404_543,
+PARQUET_FILES: dict[str, str] = {
+    "train-00000-of-00002-fdc52038be08b4c4.parquet": (
+        "52453ebda303d1e7ab7bf92b4738a148e495f0396e3bc5d98f42ada6123f5dab"
+    ),
+    "train-00001-of-00002-f58eaf6bb83fd3ad.parquet": (
+        "fe62779a9e231ccdf03f5eee3d02e9b64d604deca209aa77a7b7afc6bb652c69"
+    ),
+    "validation-00000-of-00001-9d1404b06c7fb129.parquet": (
+        "24c23524d92976ad12b61b7a8d675faace3d323e99bc584a76f5f98c93233907"
+    ),
+    "test-00000-of-00001-f6660aa778291464.parquet": (
+        "b43ef910e979827b0ac28d75734ebf3e86b83d83f8ec6fa2aec5047d87f3c066"
+    ),
 }
 
 
@@ -262,7 +271,7 @@ def prepare_documents(
 def download(dest: Path = RVL_CDIP_DIR) -> Path:
     """Download the mirror's parquet files at the pinned revision.
 
-    A file already present with the expected size is not fetched again.
+    A file already present with the pinned SHA-256 is not fetched again.
 
     Args:
         dest: Folder for the parquet files.
@@ -273,7 +282,8 @@ def download(dest: Path = RVL_CDIP_DIR) -> Path:
     Raises:
         ValueError: When `dest` holds parquet files of another revision, which
             `prepare_documents` would otherwise read as extra shards.
-        OSError: When a downloaded file does not have the expected size.
+        OSError: When a downloaded file does not have the pinned SHA-256; the
+            target is left untouched.
     """
     dest.mkdir(parents=True, exist_ok=True)
     unknown = sorted(
@@ -284,22 +294,22 @@ def download(dest: Path = RVL_CDIP_DIR) -> Path:
             f"Remove parquet files not in this revision from {dest}: {unknown}"
         )
     base = f"https://huggingface.co/datasets/{HF_REPOSITORY}/resolve/{HF_REVISION}"
-    for name, size in PARQUET_FILES.items():
+    for name, expected in PARQUET_FILES.items():
         target = dest / name
-        if target.exists() and target.stat().st_size == size:
+        if target.exists() and sha256_file(target) == expected:
             logger.info("Already present: %s", name)
             continue
-        logger.info("Downloading %s (%.0f MB) ...", name, size / 1024**2)
+        logger.info("Downloading %s ...", name)
         partial = target.with_suffix(".part")
         with urllib.request.urlopen(
             f"{base}/data/{name}", timeout=DOWNLOAD_TIMEOUT
         ) as response:
             with partial.open("wb") as out:
                 shutil.copyfileobj(response, out, length=1024**2)
-        if partial.stat().st_size != size:
-            raise OSError(
-                f"{name}: expected {size} bytes, got {partial.stat().st_size}"
-            )
+        actual = sha256_file(partial)
+        if actual != expected:
+            partial.unlink()
+            raise OSError(f"{name}: expected sha256 {expected}, got {actual}")
         partial.replace(target)
     return dest
 

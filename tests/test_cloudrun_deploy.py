@@ -45,6 +45,12 @@ Cannot find service [credit-scoring-api]" >&2; exit 1 ;;
     printf 'manual\\tcredit-scoring-api-00001-aaa\\thttps://manual---x.a.run.app\\n'
     printf '{TAG}\\t{REVISION}\\t{TAG_URL}\\n' ;;
   "run deploy"*) echo "Deploying... noise" ;;
+  "storage objects describe"*)
+    if [ "${{STUB_MODEL:-present}}" = missing ]; then
+      echo "ERROR: (gcloud.storage.objects.describe) gs://x not found: 404" >&2
+      exit 1
+    fi
+    echo "1/pipeline.joblib" ;;
 esac
 """
 
@@ -66,6 +72,7 @@ def _run(
     describe: str = "exists",
     version_text: str = "1\n",
     unset: tuple[str, ...] = (),
+    model: str = "present",
 ) -> subprocess.CompletedProcess[str]:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -79,6 +86,7 @@ def _run(
         **ENV,
         "STUB_LOG": (tmp_path / "calls.log").as_posix(),
         "STUB_DESCRIBE": describe,
+        "STUB_MODEL": model,
         "CS_MODEL_VERSION_FILE": version_file.as_posix(),
     }
     for name in unset:
@@ -182,3 +190,20 @@ def test_missing_required_env_aborts_with_usage(tmp_path: Path) -> None:
 
 def test_committed_model_version_is_a_registry_version() -> None:
     assert re.fullmatch(r"[1-9][0-9]*", MODEL_VERSION.read_text().strip())
+
+
+def test_missing_model_bundle_aborts_before_deploy(tmp_path: Path) -> None:
+    result = _run(tmp_path, model="missing")
+    assert result.returncode == 1
+    assert "gs://p-cs-models/1/pipeline.joblib not found" in result.stderr
+    assert not [c for c in _calls(tmp_path) if c.startswith("run deploy")]
+
+
+def test_model_check_reads_the_versioned_object(tmp_path: Path) -> None:
+    result = _run(tmp_path, version_text="7\n")
+    assert result.returncode == 0, result.stderr
+    checks = [c for c in _calls(tmp_path) if c.startswith("storage objects describe")]
+    assert checks == [
+        "storage objects describe gs://p-cs-models/7/pipeline.joblib "
+        "--format=value(name)"
+    ]

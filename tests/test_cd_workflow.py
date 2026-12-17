@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
+
+from test_cloudrun_deploy import _bash
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 CD = PROJECT_ROOT / ".github" / "workflows" / "cd.yml"
@@ -138,7 +142,7 @@ def test_failed_smoke_can_be_forced_for_rollback_proof(
 def test_traffic_split_is_always_recorded(job: dict[str, Any]) -> None:
     step = _step(job, "Traffic split")
     assert step["if"].startswith("always()")
-    assert _index(job, "Traffic split") == len(job["steps"]) - 1
+    assert _index(job, "Traffic split") > _index(job, "Roll traffic back")
 
 
 def test_no_service_account_key_material_in_repo() -> None:
@@ -171,3 +175,165 @@ def test_traffic_split_needs_a_successful_login(job: dict[str, Any]) -> None:
     auth = _step(job, "Authenticate to Google Cloud")
     split = _step(job, "Traffic split")
     assert split["if"] == f"always() && steps.{auth['id']}.outcome == 'success'"
+
+
+def _by_id(job: dict[str, Any], step_id: str) -> dict[str, Any]:
+    matches = [s for s in job["steps"] if s.get("id") == step_id]
+    assert matches, f"no step with id {step_id!r}"
+    return matches[0]
+
+
+def test_cd_deploys_through_the_production_environment(job: dict[str, Any]) -> None:
+    environment = job["environment"]
+    assert environment["name"] == "production"
+    assert "steps.public.outputs.url" in environment["url"]
+
+
+def test_serving_revisions_are_recorded_before_the_traffic_move(
+    job: dict[str, Any],
+) -> None:
+    record = _step(job, "Record the serving revisions")
+    assert record["id"] == "previous"
+    assert "deploy/cloudrun/traffic.sh serving" in record["run"]
+    assert "GITHUB_OUTPUT" in record["run"]
+    assert _index(job, "Record the serving revisions") < _index(
+        job, "Move traffic to the revision"
+    )
+    assert _index(job, "Smoke-test the tagged revision") < _index(
+        job, "Record the serving revisions"
+    )
+
+
+def test_rollback_runs_only_when_the_public_smoke_fails_after_the_move(
+    job: dict[str, Any],
+) -> None:
+    rollback = _step(job, "Roll traffic back")
+    assert rollback["id"] == "rollback"
+    condition = rollback["if"]
+    assert "failure()" in condition
+    assert "steps.traffic.outcome == 'success'" in condition
+    assert "steps.public.outcome == 'failure'" in condition
+    assert "steps.previous.outputs.revisions" in str(rollback)
+    assert '--to-revisions "$PREVIOUS"' in rollback["run"]
+    assert _index(job, "Smoke-test the public URL") < _index(job, "Roll traffic back")
+    assert _by_id(job, "traffic")["name"] == "Move traffic to the revision"
+    assert _by_id(job, "public")["name"] == "Smoke-test the public URL"
+
+
+def test_rollback_skips_when_nothing_was_recorded(job: dict[str, Any]) -> None:
+    run = _step(job, "Roll traffic back")["run"]
+    assert '-z "$PREVIOUS"' in run
+    assert run.index('-z "$PREVIOUS"') < run.index("update-traffic")
+
+
+def test_public_smoke_failure_can_be_forced_for_rollback_proof(
+    workflow: dict[str, Any], job: dict[str, Any]
+) -> None:
+    inputs = _triggers(workflow)["workflow_dispatch"]["inputs"]
+    assert inputs["force_public_smoke_failure"]["type"] == "boolean"
+    assert inputs["force_public_smoke_failure"]["default"] is False
+    assert "force_public_smoke_failure" in str(_step(job, "Smoke-test the public URL"))
+
+
+def test_public_url_is_an_output_before_the_smoke_runs(job: dict[str, Any]) -> None:
+    run = _step(job, "Smoke-test the public URL")["run"]
+    assert run.index("GITHUB_OUTPUT") < run.index("deploy/k8s/smoke.sh")
+
+
+def test_cd_writes_a_summary_after_failure(job: dict[str, Any]) -> None:
+    last = job["steps"][-1]
+    assert last["name"] == "Summary"
+    assert last["if"] == "always()"
+    assert "GITHUB_STEP_SUMMARY" in last["run"]
+    text = str(last)
+    for needle in (
+        "steps.tagged.outcome",
+        "steps.traffic.outcome",
+        "steps.public.outcome",
+        "steps.rollback.outcome",
+        "steps.deploy.outputs.revision",
+        "deploy/model-version",
+    ):
+        assert needle in text
+
+
+def test_a_failed_revision_record_stops_the_deploy(job: dict[str, Any]) -> None:
+    """Under `bash -e` a failure inside `echo "$(...)"` is ignored."""
+    run = _step(job, "Record the serving revisions")["run"]
+    assert 'revisions="$(deploy/cloudrun/traffic.sh serving)"' in run
+    echo = [line for line in run.splitlines() if "GITHUB_OUTPUT" in line]
+    assert echo and all("$(" not in line for line in echo)
+
+
+def test_rollback_condition_is_exact(job: dict[str, Any]) -> None:
+    assert _step(job, "Roll traffic back")["if"] == (
+        "failure() && steps.traffic.outcome == 'success' "
+        "&& steps.public.outcome == 'failure'"
+    )
+
+
+ROLLBACK_STUB = """#!/usr/bin/env bash
+echo "$*" >> "$STUB_LOG"
+"""
+
+
+def _run_rollback(
+    job: dict[str, Any], tmp_path: Path, previous: str
+) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stub = bin_dir / "gcloud"
+    stub.write_bytes(ROLLBACK_STUB.encode())
+    stub.chmod(0o755)
+    step = _step(job, "Roll traffic back")
+    env = {
+        **os.environ,
+        "STUB_LOG": (tmp_path / "calls.log").as_posix(),
+        "STUB_BIN": str(bin_dir),
+        "SERVICE": "credit-scoring-api",
+        "REGION": "europe-central2",
+        "PREVIOUS": previous,
+        "REVISION": "rev-new",
+    }
+    command = (
+        'PATH="$(cygpath -u "$STUB_BIN" 2>/dev/null || echo "$STUB_BIN"):$PATH"; '
+        + step["run"]
+    )
+    result = subprocess.run(
+        [_bash(), "-e", "-c", command],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    log = tmp_path / "calls.log"
+    calls = log.read_text().splitlines() if log.exists() else []
+    return result, calls
+
+
+def test_rollback_restores_the_recorded_split(
+    job: dict[str, Any], tmp_path: Path
+) -> None:
+    result, calls = _run_rollback(job, tmp_path, "rev-a=90,rev-b=10")
+    assert result.returncode == 0, result.stderr
+    assert calls == [
+        "run services update-traffic credit-scoring-api --region europe-central2 "
+        "--to-revisions rev-a=90,rev-b=10"
+    ]
+
+
+def test_rollback_skips_when_nothing_was_recorded_by_running_it(
+    job: dict[str, Any], tmp_path: Path
+) -> None:
+    result, calls = _run_rollback(job, tmp_path, "")
+    assert result.returncode == 0, result.stderr
+    assert calls == []
+
+
+def test_rollback_skips_when_only_the_new_revision_served(
+    job: dict[str, Any], tmp_path: Path
+) -> None:
+    """On a first deploy the new revision is created with all the traffic."""
+    result, calls = _run_rollback(job, tmp_path, "rev-new=100")
+    assert result.returncode == 0, result.stderr
+    assert calls == []

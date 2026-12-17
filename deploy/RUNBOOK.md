@@ -300,3 +300,23 @@ pods the overlay never created. `kind delete cluster` removes the node container
 every resource and side-loaded image. `kind create cluster` switches the
 current kubectl context to the new cluster; switch back with
 `kubectl config use-context kind-credit-scoring`.
+
+## Cloud Run
+
+### Rolling back by hand
+
+CD does this by itself when the public smoke test fails after the traffic
+move. By hand, from Cloud Shell:
+
+```bash
+gcloud run revisions list --service credit-scoring-api --region europe-central2
+gcloud run services describe credit-scoring-api --region europe-central2 \
+  --format='yaml(status.traffic)'
+gcloud run services update-traffic credit-scoring-api --region europe-central2 \
+  --to-revisions <previous-revision>=100
+```
+
+`revisions list` shows every revision and which one is serving. `describe`
+shows the current split, including tag-only revisions at 0 percent.
+`update-traffic` moves the whole split back in one call, and the new revision
+stays deployed and reachable at its tag URL.

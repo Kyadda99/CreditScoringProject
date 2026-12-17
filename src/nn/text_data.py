@@ -21,12 +21,13 @@ import pandas as pd
 from sklearn.model_selection import train_test_split
 
 from config import DESCRIPTIONS_PATH, RANDOM_STATE
-from download_data import kaggle_download
+from download_data import kaggle_download, verify_sha256
 
 logger = logging.getLogger(__name__)
 
-KAGGLE_DATASET = "wordsforthewise/lending-club"
+KAGGLE_DATASET = "wordsforthewise/lending-club/versions/3"
 KAGGLE_FILE = "accepted_2007_to_2018Q4.csv.gz"
+KAGGLE_FILE_SHA256 = "55c16f75120f897683f02e7aabcf080d0e4a20c4832feb1d592cfa941bd62a2d"
 
 TEXT_COLUMN = "desc"
 LABEL_COLUMN = "purpose"
@@ -160,6 +161,7 @@ def download(dest: Path = DESCRIPTIONS_PATH) -> Path:
     cached = kaggle_download(
         KAGGLE_DATASET, KAGGLE_FILE, cache_dir=dest.parent / "kagglehub"
     )
+    verify_sha256(cached, KAGGLE_FILE_SHA256)
 
     frame = pd.read_csv(cached, usecols=[TEXT_COLUMN, LABEL_COLUMN], dtype=str)
     frame = frame.dropna(subset=[TEXT_COLUMN])

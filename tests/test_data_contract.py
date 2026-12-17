@@ -16,8 +16,9 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from config import ID_COLUMN, TARGET, split_feature_groups
+from config import DATA_PATH, ID_COLUMN, TARGET, split_feature_groups
 from data import load_data
+from download_data import APPLICATION_TRAIN_SHA256, sha256_file
 
 pytestmark = pytest.mark.requires_data
 
@@ -145,3 +146,7 @@ def test_groups_cover_every_column_but_target_and_id(df: pd.DataFrame) -> None:
 def test_loader_applies_hygiene(df: pd.DataFrame) -> None:
     assert df["TARGET"].notna().all()
     assert "XNA" not in set(df["CODE_GENDER"].unique())
+
+
+def test_raw_file_matches_the_pinned_hash() -> None:
+    assert sha256_file(DATA_PATH) == APPLICATION_TRAIN_SHA256

@@ -40,16 +40,90 @@ jobs:
         run: uv sync
 
       - name: Ruff
+        id: ruff
         run: uv run ruff check .
 
       - name: Black
+        id: black
         run: uv run black --check .
 
       # The Home Credit dataset needs Kaggle credentials and weighs ~160 MB,
       # so CI does not download it. Tests marked `requires_data` skip
       # themselves; the rest must pass.
       - name: Pytest
-        run: uv run pytest -m "not integration"
+        id: pytest
+        run: >-
+          uv run pytest -m "not integration"
+          --cov --cov-report=term --cov-report=xml:coverage.xml
+          --junitxml=junit-unit.xml
+
+      - name: Summary
+        if: always()
+        env:
+          RUFF: ${{ steps.ruff.outcome }}
+          BLACK: ${{ steps.black.outcome }}
+        run: |
+          {
+            echo "### Lint and unit tests"
+            echo "| ruff | black |"
+            echo "|---|---|"
+            echo "| $RUFF | $BLACK |"
+            echo
+            python3 scripts/ci_summary.py junit junit-unit.xml --title "Unit tests"
+            python3 scripts/ci_summary.py coverage coverage.xml
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-reports
+          path: |
+            junit-unit.xml
+            coverage.xml
+          if-no-files-found: ignore
+
+  audit:
+    runs-on: ubuntu-latest
+    env:
+      UV_LOCKED: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.11.14"
+
+      # The serving image installs no dependency group, so each group is
+      # excluded by name: `uv audit` 0.11.14 ignores --no-default-groups.
+      # The result line goes to stderr, hence 2>&1 before tee.
+      - name: Audit the image dependencies
+        id: image
+        shell: bash
+        run: >-
+          uv audit --locked
+          --no-group dev --no-group load --no-group training
+          --no-group nn --no-group export
+          --python-platform x86_64-unknown-linux-gnu
+          2>&1 | tee audit-image.txt
+
+      - name: Audit every group (report only)
+        id: all
+        continue-on-error: true
+        shell: bash
+        run: >-
+          uv audit --locked --python-platform x86_64-unknown-linux-gnu
+          2>&1 | tee audit-all.txt
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Dependency audit"
+            python3 scripts/ci_summary.py audit audit-image.txt --title "Serving image (blocking)"
+            python3 scripts/ci_summary.py audit audit-all.txt --title "Every group (report only)"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   build:
     runs-on: ubuntu-latest
@@ -61,6 +135,7 @@ jobs:
       # Populates the layer cache the later jobs build from. Nothing is pushed.
       # No ca-bundle secret: the Dockerfile's guard skips an absent one.
       - name: Build the serving image
+        id: serve
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -72,6 +147,7 @@ jobs:
       # Proves the job-service image builds on Linux.
       # Nothing deploys it in CI: the network bundles are not in the repository.
       - name: Build the job-service image
+        id: nn
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -79,6 +155,22 @@ jobs:
           tags: credit-scoring/nn:ci
           cache-from: type=gha,scope=nn-serve
           cache-to: type=gha,scope=nn-serve,mode=max
+
+      - name: Summary
+        if: always()
+        env:
+          SERVE_OUTCOME: ${{ steps.serve.outcome }}
+          SERVE_ID: ${{ steps.serve.outputs.imageid }}
+          NN_OUTCOME: ${{ steps.nn.outcome }}
+          NN_ID: ${{ steps.nn.outputs.imageid }}
+        run: |
+          {
+            echo "### Image build"
+            echo "| target | tag | result | image id |"
+            echo "|---|---|---|---|"
+            echo "| serve | credit-scoring/api:ci | $SERVE_OUTCOME | \`${SERVE_ID:-none}\` |"
+            echo "| nn-serve | credit-scoring/nn:ci | $NN_OUTCOME | \`${NN_ID:-none}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   integration:
     needs: [lint-and-test, build]
@@ -127,7 +219,15 @@ jobs:
         run: $COMPOSE up -d --wait --wait-timeout 120 --no-build
 
       - name: Integration tests
-        run: uv run pytest -m integration
+        run: uv run pytest -m integration --junitxml=junit-integration.xml
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Compose integration"
+            python3 scripts/ci_summary.py junit junit-integration.xml --title "Integration tests"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Stack logs
         if: failure()
@@ -140,6 +240,7 @@ jobs:
   kind:
     needs: [lint-and-test, build]
     runs-on: ubuntu-latest
+    environment: dev
     timeout-minutes: 30
     env:
       UV_LOCKED: "1"
@@ -224,9 +325,11 @@ jobs:
           kubectl -n credit-dev rollout status deployment/api --timeout=300s
 
       - name: Smoke test
+        id: smoke
         run: deploy/k8s/smoke.sh http://credit-dev.localtest.me credit-dev.localtest.me
 
       - name: Load test
+        id: load
         run: >-
           uv run --group load locust -f tests/load/locustfile.py
           --host http://credit-dev.localtest.me
@@ -242,6 +345,22 @@ jobs:
           kubectl -n credit-dev logs deployment/api --all-containers --tail=200 || true
           kubectl -n credit-dev logs deployment/redis --tail=100 || true
           kubectl -n ingress-nginx logs deployment/ingress-nginx-controller --tail=100 || true
+
+      - name: Summary
+        if: always()
+        env:
+          SMOKE: ${{ steps.smoke.outcome }}
+          LOAD: ${{ steps.load.outcome }}
+        run: |
+          {
+            echo "### kind cluster (dev overlay)"
+            echo "| smoke test | load test |"
+            echo "|---|---|"
+            echo "| $SMOKE | $LOAD |"
+            echo
+            python3 scripts/ci_summary.py locust locust-ci_stats.csv --title "Locust, 5 users, 60 s"
+            echo "Thresholds: failure ratio <= $CS_LOAD_MAX_FAIL_RATIO, p95 <= $CS_LOAD_MAX_P95_MS ms, at least $CS_LOAD_MIN_REQUESTS requests."
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Locust results
         if: always()
