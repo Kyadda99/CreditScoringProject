@@ -71,6 +71,12 @@ class ScoringUser(HttpUser):
 
     wait_time = between(0.1, 0.5)
 
+    def __init__(self, environment: Environment) -> None:
+        """Verify TLS against REQUESTS_CA_BUNDLE when it is set."""
+        super().__init__(environment)
+        # HttpUser sets trust_env = False, so requests ignores REQUESTS_CA_BUNDLE.
+        self.client.verify = os.environ.get("REQUESTS_CA_BUNDLE", True)
+
     def _application(self) -> dict[str, float | str]:
         """Return one application, either a cache-warm repeat or a fresh miss."""
         if random.random() < REPEAT_RATE:
