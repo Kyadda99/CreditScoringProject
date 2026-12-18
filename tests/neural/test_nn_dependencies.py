@@ -46,6 +46,20 @@ def test_nn_group_stays_free_of_training_only_packages() -> None:
     assert _names("nn") & {"matplotlib", "mlflow", "prefect"} == set()
 
 
+def test_transformers_lives_in_the_hf_group() -> None:
+    assert "transformers" in _names("hf")
+    assert "transformers" not in _names("nn")
+    assert not [
+        d
+        for d in PYPROJECT["project"]["dependencies"]
+        if d.lower().startswith("transformers")
+    ]
+
+
+def test_hf_is_a_local_default_group() -> None:
+    assert "hf" in PYPROJECT["tool"]["uv"]["default-groups"]
+
+
 # Settings that change what `uv export` resolves, or that uv refuses together
 # with --frozen (CI sets UV_LOCKED). --frozen stays, so the lock is never
 # rewritten by a test.

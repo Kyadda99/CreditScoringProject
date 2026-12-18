@@ -379,7 +379,7 @@ Tabular MLP on the Home Credit test rows (seed 42, best validation epoch):
 - **The annuity gains most:** R2 0.778 against 0.666, MAE 25% lower.
 
 Further experiments, recorded and not served (`cs-compare-mlp`, `cs-tune-text`,
-`cs-nn-export`, `cs-nn-embed`):
+`cs-nn-export`, `cs-nn-embed`, `cs-detect-layout`, `cs-train-bert`):
 
 | Experiment | Result |
 |---|---|
@@ -389,10 +389,15 @@ Further experiments, recorded and not served (`cs-compare-mlp`, `cs-tune-text`,
 | LSTM search (Optuna, 12 trials on 30% of the training texts, best setting refit on the full training split) | hidden 64, dropout 0.48, learning rate 2.8e-3: macro-F1 0.503, level with the default settings (0.508) and below the TF-IDF baseline (0.544) |
 | ONNX export, CPU, one thread | onnxruntime predicts the same class as PyTorch on 2,000 test descriptions and 64 test pages; logits differ by at most 5.2e-6 (LSTM) and 3.4e-5 (ResNet18). Median latency per item: LSTM 0.37 ms against 1.04 ms, ResNet18 33.3 ms against 50.2 ms. The files are no smaller: 9.18 MB against the 9.45 MB bundle, which also holds the vocabulary, and 44.8 MB for both ResNet18 files |
 | ResNet18 embeddings (512 values before the classifier) | 64% of each test page's 5 nearest neighbours share its class; per class this ranges from 0.88 (file folder) to 0.34 (scientific report) and follows the per-class F1 (Spearman 0.97) |
+| DistilBERT fine-tuned on the descriptions (same split, loss and early stopping as the LSTM) | accuracy 0.609, macro-F1 0.594, against 0.587 / 0.544 for TF-IDF and 0.560 / 0.508 for the LSTM; the gain is largest in the small classes (vacation, house, moving: about +10 points each over TF-IDF). 67 M parameters, 16 minutes on the GPU for 3 epochs, best at epoch 2 |
+| Page-layout detection (pretrained RT-DETRv2 trained on DocLayNet, 12 test pages, threshold 0.5) | 23 boxes per page; confident on typeset pages (scientific publication 0.89 mean score, advertisement 0.88), least on invoices (0.67) and handwriting (0.65). Forms come out as label-value pairs; a ruled payment grid comes back as both `form` and `table`. No mAP: the pages have no reference boxes |
 
 - **Neither extra capacity nor tuning moves the networks.** On the default
   task the MLP stays level with logistic regression; on the descriptions the
-  bag-of-words baseline still wins.
+  bag-of-words baseline still beats the LSTM.
+- **Pretraining does.** DistilBERT, pretrained on general English and then
+  fine-tuned, is the only network that beats the baseline on the
+  descriptions, most where a class has few training texts.
 - **A 12-trial search is a small sample.** Ten of its trials were random,
   so it found a setting as good as the default, not a better one.
 - **The exported LSTM scores one text at a time.** Neither ONNX exporter
@@ -413,6 +418,8 @@ uv run cs-compare-mlp             # optional: small vs large MLP; MLP rows next 
 uv run cs-tune-text               # optional: 1- vs 2-layer LSTM, Optuna search on 30% of the texts; no bundle written
 uv run cs-nn-export               # optional: both networks to ONNX (models/nn/onnx/), CPU benchmark against PyTorch
 uv run cs-nn-embed                # optional: ResNet18 embeddings of the test pages, nearest neighbours, t-SNE
+uv run cs-detect-layout           # optional: pretrained layout detector on 12 test pages, boxes drawn and counted
+uv run cs-train-bert              # optional: fine-tune DistilBERT on the description split; not served
 ```
 
 `uv sync` installs PyTorch from the CUDA 13.0 index on Windows and from the
@@ -534,6 +541,8 @@ Where each of the four micro-credentials is shown in this repository.
 | Tabular MLP: binary, multiclass, regression; size comparison | [`src/nn/tabular_model.py`](src/nn/tabular_model.py), [`src/nn/tabular_comparison.py`](src/nn/tabular_comparison.py) |
 | Regularisation, early stopping, LR schedule | [`src/nn/training.py`](src/nn/training.py) |
 | ONNX export and inference benchmark; CNN embeddings | [`src/nn/export.py`](src/nn/export.py), [`src/nn/embeddings.py`](src/nn/embeddings.py) |
+| Object detection with a pretrained model (page layout) | [`src/nn/layout_detection.py`](src/nn/layout_detection.py) |
+| Fine-tuning a pretrained BERT model on text | [`src/nn/bert_text.py`](src/nn/bert_text.py) |
 | Serving the networks | [`src/nn_service/`](src/nn_service/), the [Neural networks](#neural-networks) section |
 
 ### Implementacja systemow AI

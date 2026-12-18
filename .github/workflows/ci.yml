@@ -104,7 +104,7 @@ jobs:
         run: >-
           uv audit --locked
           --no-group dev --no-group load --no-group training
-          --no-group nn --no-group export
+          --no-group nn --no-group export --no-group hf
           --python-platform x86_64-unknown-linux-gnu
           2>&1 | tee audit-image.txt
 
@@ -178,9 +178,9 @@ jobs:
     runs-on: ubuntu-latest
     env:
       UV_LOCKED: "1"
-      # The default groups include torch and the ONNX tools, which this job
-      # never imports.
-      UV_NO_GROUP: nn export
+      # The default groups include torch, the ONNX tools and transformers,
+      # which this job never imports.
+      UV_NO_GROUP: nn export hf
       CS_INTEGRATION_REQUIRE_STACK: "1"
       COMPOSE: docker compose -f docker-compose.yml -f docker-compose.ci.yml --profile serve
     steps:
@@ -245,9 +245,9 @@ jobs:
     timeout-minutes: 30
     env:
       UV_LOCKED: "1"
-      # The default groups include torch and the ONNX tools, which this job
-      # never imports.
-      UV_NO_GROUP: nn export
+      # The default groups include torch, the ONNX tools and transformers,
+      # which this job never imports.
+      UV_NO_GROUP: nn export hf
       KIND_VERSION: v0.33.0
       # Within one minor version of the node image in deploy/kind/cluster.yaml.
       KUBECTL_VERSION: v1.33.4

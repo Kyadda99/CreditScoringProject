@@ -1,4 +1,4 @@
-"""The serving modules import nothing from the training or export groups.
+"""The serving modules import nothing from the training, export or hf groups.
 
 The nn-serve image installs the `nn` group alone, so any of these imports
 would crash the API or the worker at startup.
@@ -20,6 +20,9 @@ TRAINING_ONLY = (
     "onnx",
     "onnxruntime",
     "onnxscript",
+    "transformers",
+    "tokenizers",
+    "huggingface_hub",
 )
 
 

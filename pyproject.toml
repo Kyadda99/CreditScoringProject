@@ -54,6 +54,8 @@ cs-tune-text = "nn.text_search:cli"
 cs-compare-mlp = "nn.tabular_comparison:cli"
 cs-nn-export = "nn.export:cli"
 cs-nn-embed = "nn.embeddings:cli"
+cs-detect-layout = "nn.layout_detection:cli"
+cs-train-bert = "nn.bert_text:cli"
 cs-nn-serve = "nn_service.app:main"
 cs-nn-worker = "nn_service.worker:main"
 
@@ -114,11 +116,16 @@ export = [
     "onnxruntime>=1.32.0",
     "onnxscript>=0.7.2",
 ]
+# Hugging Face models for local experiments only; no image installs this group.
+hf = [
+    "transformers>=5.27.1",
+]
 
 # Locally we want dev for tests, training for cs-train and cs-download, nn for
-# the neural networks and export for ONNX. The scoring image skips all four.
+# the neural networks, export for ONNX and hf for the Hugging Face models. The
+# scoring image skips all five.
 [tool.uv]
-default-groups = ["dev", "training", "nn", "export"]
+default-groups = ["dev", "training", "nn", "export", "hf"]
 # On Linux XGBoost pulls in `nvidia-nccl-cu13`, 288 MB of CUDA libraries for
 # collective communication between GPUs. The scoring service handles one row on
 # CPU and never sees a GPU, and the image grew from 700 MB to 1.4 GB because of
