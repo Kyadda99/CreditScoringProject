@@ -204,7 +204,7 @@ def test_serving_revisions_are_recorded_before_the_traffic_move(
     )
 
 
-def test_rollback_runs_only_when_the_public_smoke_fails_after_the_move(
+def test_rollback_runs_when_the_public_smoke_does_not_pass_after_the_move(
     job: dict[str, Any],
 ) -> None:
     rollback = _step(job, "Roll traffic back")
@@ -212,7 +212,7 @@ def test_rollback_runs_only_when_the_public_smoke_fails_after_the_move(
     condition = rollback["if"]
     assert "failure()" in condition
     assert "steps.traffic.outcome == 'success'" in condition
-    assert "steps.public.outcome == 'failure'" in condition
+    assert "steps.public.outcome != 'success'" in condition
     assert "steps.previous.outputs.revisions" in str(rollback)
     assert '--to-revisions "$PREVIOUS"' in rollback["run"]
     assert _index(job, "Smoke-test the public URL") < _index(job, "Roll traffic back")
@@ -266,9 +266,10 @@ def test_a_failed_revision_record_stops_the_deploy(job: dict[str, Any]) -> None:
 
 
 def test_rollback_condition_is_exact(job: dict[str, Any]) -> None:
+    """A cancel or a job timeout after the traffic move also rolls back."""
     assert _step(job, "Roll traffic back")["if"] == (
-        "failure() && steps.traffic.outcome == 'success' "
-        "&& steps.public.outcome == 'failure'"
+        "(failure() || cancelled()) && steps.traffic.outcome == 'success' "
+        "&& steps.public.outcome != 'success'"
     )
 
 

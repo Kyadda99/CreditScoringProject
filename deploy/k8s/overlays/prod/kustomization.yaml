@@ -21,6 +21,12 @@ secretGenerator:
   - name: api-secrets
     envs:
       - secret.env
+  # tls.crt and tls.key are gitignored and issued by deploy/k8s/tls.sh.
+  - name: api-tls
+    type: kubernetes.io/tls
+    files:
+      - tls.crt
+      - tls.key
 
 patches:
   - path: ingress-host.yaml

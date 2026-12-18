@@ -110,6 +110,7 @@ jobs:
 
       - name: Audit every group (report only)
         id: all
+        if: ${{ !cancelled() }}
         continue-on-error: true
         shell: bash
         run: >-
@@ -303,6 +304,9 @@ jobs:
       - name: Generate the Redis secret
         run: printf 'REDIS_PASSWORD=%s\n' "$(openssl rand -hex 24)" > deploy/k8s/overlays/dev/secret.env
 
+      - name: Issue the TLS certificate
+        run: deploy/k8s/tls.sh dev
+
       # The ingress-nginx admission webhook can reject the Ingress for a few
       # seconds after the controller reports ready.
       - name: Apply the dev overlay
@@ -326,13 +330,17 @@ jobs:
 
       - name: Smoke test
         id: smoke
-        run: deploy/k8s/smoke.sh http://credit-dev.localtest.me credit-dev.localtest.me
+        env:
+          SMOKE_CACERT: deploy/k8s/tls/ca.crt
+        run: deploy/k8s/smoke.sh https://credit-dev.localtest.me credit-dev.localtest.me
 
       - name: Load test
         id: load
+        env:
+          REQUESTS_CA_BUNDLE: deploy/k8s/tls/ca.crt
         run: >-
           uv run --group load locust -f tests/load/locustfile.py
-          --host http://credit-dev.localtest.me
+          --host https://credit-dev.localtest.me
           --headless --users 5 --spawn-rate 5 --run-time 60s
           --csv locust-ci
 

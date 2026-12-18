@@ -11,13 +11,13 @@ import pyarrow.parquet as pq
 import pytest
 from PIL import Image, ImageDraw
 
-from nn import documents_data
+from nn import documents_data, page_hashes
 from nn.documents_data import (
     CLASS_TO_INDEX,
     DOCUMENT_CLASSES,
-    PREPROCESS_SIZE,
     prepare_documents,
 )
+from nn.image_model import PREPROCESS_SIZE
 
 AVAILABLE = {"train": 4, "validation": 2, "test": 2}
 PER_CLASS = {"train": 3, "val": 1, "test": 1}
@@ -341,3 +341,81 @@ def test_pinned_files_carry_sha256_digests() -> None:
         assert isinstance(digest, str)
         assert len(digest) == 64
         int(digest, 16)
+
+
+def test_parallel_hashing_matches_sequential(duplicated: Path) -> None:
+    sequential = documents_data._excluded_rows(duplicated, workers=1)
+    assert sequential
+    assert documents_data._excluded_rows(duplicated, workers=2) == sequential
+
+
+def test_hash_file_returns_one_digest_and_label_per_row(source: Path) -> None:
+    path = sorted(source.glob("validation-*.parquet"))[0]
+    rows = page_hashes.hash_file(path)
+    assert len(rows) == pq.ParquetFile(path).metadata.num_rows
+    assert all(len(digest) == 64 and isinstance(label, int) for digest, label in rows)
+
+
+def test_pool_workers_do_not_import_torch() -> None:
+    """Spawned workers re-import the entry module too (`cs-nn-download-documents`).
+
+    torch there would cost seconds per worker.
+    """
+    import subprocess
+    import sys
+
+    probe = "import sys, nn.documents_data; print('torch' in sys.modules)"
+    result = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        text=True,
+        check=True,
+        cwd=Path(__file__).resolve().parents[2] / "src",
+    )
+    assert result.stdout.strip() == "False"
+
+
+def test_download_fetches_files_concurrently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    import time
+
+    active = 0
+    peak = 0
+    lock = threading.Lock()
+
+    def _urlopen(url: str, **_kwargs: object) -> io.BytesIO:
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        time.sleep(0.2)
+        with lock:
+            active -= 1
+        return io.BytesIO(b"abc")
+
+    names = {f"{i}.parquet": ABC_SHA256 for i in range(4)}
+    monkeypatch.setattr(documents_data, "PARQUET_FILES", names)
+    monkeypatch.setattr(documents_data.urllib.request, "urlopen", _urlopen)
+    documents_data.download(tmp_path, workers=4)
+    assert peak > 1
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(names)
+
+
+def test_download_reraises_a_hash_mismatch_after_the_others_finish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _urlopen(url: str, **_kwargs: object) -> io.BytesIO:
+        return io.BytesIO(b"xyz" if url.endswith("bad.parquet") else b"abc")
+
+    names = {
+        "a.parquet": ABC_SHA256,
+        "bad.parquet": ABC_SHA256,
+        "c.parquet": ABC_SHA256,
+    }
+    monkeypatch.setattr(documents_data, "PARQUET_FILES", names)
+    monkeypatch.setattr(documents_data.urllib.request, "urlopen", _urlopen)
+    with pytest.raises(OSError, match="bad.parquet: expected sha256"):
+        documents_data.download(tmp_path, workers=3)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["a.parquet", "c.parquet"]

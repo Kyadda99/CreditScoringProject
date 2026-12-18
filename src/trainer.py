@@ -20,6 +20,7 @@ from sklearn.pipeline import Pipeline
 
 from config import COST_FN, COST_FP, RANDOM_STATE
 from evaluation import DEFAULT_THRESHOLD, choose_threshold, evaluate
+from mixins import LoggedTimingMixin
 from preprocessor import Preprocessor
 from settings import TrainingSettings
 from strategies import (
@@ -107,8 +108,10 @@ def out_of_fold_threshold(
     return threshold, cost, oof_proba
 
 
-class ModelTrainer:
+class ModelTrainer(LoggedTimingMixin):
     """Runs the experiment: grid, champion, threshold.
+
+    MRO: ModelTrainer -> LoggedTimingMixin -> object.
 
     Attributes:
         preprocessor: Pipeline builder for the fixed feature groups.
@@ -366,7 +369,7 @@ class ModelTrainer:
             "Choosing threshold from OOF predictions (%d folds) ...", self.cv_splits
         )
         # Bagging and kNN parallelise through joblib; see `threaded`.
-        with threaded():
+        with threaded(), self.timed("champion threshold and refit"):
             threshold, oof_cost, _ = out_of_fold_threshold(
                 self.pipeline_for(model_name, arm, ratio),
                 X_train,

@@ -59,10 +59,43 @@ def test_scoring_builder_installs_no_dependency_group(
 ) -> None:
     """The scoring image gets [project] dependencies only, so never torch."""
     syncs = _syncs(stages["builder"][1])
-    assert len(syncs) == 2
-    for sync in syncs:
-        assert "--no-default-groups" in sync
-        assert "--group" not in sync.replace("--no-default-groups", "")
+    assert len(syncs) == 1
+    assert "--no-default-groups" in syncs[0]
+    assert "--group" not in syncs[0].replace("--no-default-groups", "")
+
+
+def test_scoring_dependencies_are_built_without_the_project_source(
+    stages: dict[str, tuple[str, list[str]]],
+) -> None:
+    """A code change must not invalidate the dependency stage."""
+    instructions = stages["builder"][1]
+    assert "--no-install-project" in _syncs(instructions)[0]
+    assert not [line for line in instructions if line.startswith("COPY src")]
+
+
+def test_project_is_installed_without_dependencies(
+    stages: dict[str, tuple[str, list[str]]],
+) -> None:
+    base, instructions = stages["project"]
+    assert base == "builder"
+    installs = [line for line in instructions if "uv pip install" in line]
+    assert len(installs) == 1
+    assert "--no-deps" in installs[0]
+    assert "--target /opt/project" in installs[0]
+
+
+def test_serve_copies_dependencies_before_the_project(
+    stages: dict[str, tuple[str, list[str]]],
+) -> None:
+    """The 500 MB venv layer stays cached when only the code changes."""
+    instructions = stages["serve"][1]
+    copies = [line for line in instructions if line.startswith("COPY --from=")]
+    assert copies == [
+        "COPY --from=builder /opt/venv /opt/venv",
+        "COPY --from=project /opt/project /opt/project",
+    ]
+    env = " ".join(line for line in instructions if line.startswith("ENV"))
+    assert "PYTHONPATH=/opt/project" in env
 
 
 def test_nn_builder_installs_only_the_nn_group(

@@ -131,7 +131,9 @@ jobs:
 
       - name: Roll traffic back
         id: rollback
-        if: failure() && steps.traffic.outcome == 'success' && steps.public.outcome == 'failure'
+        # A cancel or a job timeout after the traffic move also leaves an
+        # unverified revision serving.
+        if: (failure() || cancelled()) && steps.traffic.outcome == 'success' && steps.public.outcome != 'success'
         env:
           PREVIOUS: ${{ steps.previous.outputs.revisions }}
           REVISION: ${{ steps.deploy.outputs.revision }}

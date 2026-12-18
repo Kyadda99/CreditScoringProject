@@ -63,3 +63,9 @@ def test_runbook_documents_manual_rollback() -> None:
     assert "gcloud run services update-traffic" in text
     assert "--to-revisions" in text
     assert "gcloud run revisions list" in text
+
+
+def test_runbook_reads_the_code_where_the_image_installs_it() -> None:
+    """The serve image keeps the project in /opt/project, not in the venv."""
+    assert "site-packages/api" not in _text()
+    assert "/opt/project/api/schemas.py" in _text()

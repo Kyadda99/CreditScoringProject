@@ -3,6 +3,10 @@ kind: Ingress
 metadata:
   name: nn-api
 spec:
+  tls:
+    - hosts:
+        - nn-dev.localtest.me
+      secretName: api-tls
   rules:
     - host: nn-dev.localtest.me
       http:

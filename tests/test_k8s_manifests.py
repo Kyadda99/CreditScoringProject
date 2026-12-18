@@ -50,6 +50,8 @@ def rendered(
         (env_dir / "secret.env").write_text(
             "REDIS_PASSWORD=not-a-real-password\n", encoding="utf-8"
         )
+        for name in ("tls.crt", "tls.key"):
+            (env_dir / name).write_text("not-a-real-pem\n", encoding="utf-8")
 
     result = subprocess.run(
         ["kubectl", "kustomize", str(workdir / "overlays" / overlay)],
@@ -230,7 +232,7 @@ def test_redis_password_comes_from_a_secret_in_both_workloads(
     rendered: list[dict[str, Any]],
 ) -> None:
     """One generated Secret, found by both workloads through its name hash."""
-    secrets = _by_kind(rendered, "Secret")
+    secrets = [s for s in _by_kind(rendered, "Secret") if "REDIS_PASSWORD" in s["data"]]
     assert len(secrets) == 1
     secret_name = secrets[0]["metadata"]["name"]
     assert secret_name != "api-secrets", "expected a content-hash suffix"
@@ -312,6 +314,34 @@ def test_the_generated_secret_is_ignored_and_untracked() -> None:
         line for line in tracked.stdout.splitlines() if line.endswith("secret.env")
     ]
     assert not offenders, f"a credential file is tracked: {offenders}"
+
+
+def test_both_ingresses_serve_tls(rendered: list[dict[str, Any]]) -> None:
+    secrets = [
+        s for s in _by_kind(rendered, "Secret") if s.get("type") == "kubernetes.io/tls"
+    ]
+    assert len(secrets) == 1
+    secret_name = secrets[0]["metadata"]["name"]
+    assert secret_name.startswith("api-tls")
+    for name in ("api", "nn-api"):
+        spec = _one(rendered, "Ingress", name)["spec"]
+        host = spec["rules"][0]["host"]
+        assert spec["tls"] == [{"hosts": [host], "secretName": secret_name}]
+
+
+def test_tls_material_is_gitignored() -> None:
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed")
+    paths = [K8S_DIR / "tls" / "ca.key", K8S_DIR / "tls" / "ca.crt"]
+    for name in OVERLAYS:
+        paths += [K8S_DIR / "overlays" / name / f for f in ("tls.crt", "tls.key")]
+    for path in paths:
+        ignored = subprocess.run(
+            ["git", "check-ignore", "-q", str(path)],
+            cwd=PROJECT_ROOT,
+            capture_output=True,
+        )
+        assert ignored.returncode == 0, f"{path} is not gitignored"
 
 
 def test_every_overlay_ships_an_example_secret_file() -> None:

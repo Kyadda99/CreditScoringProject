@@ -24,13 +24,16 @@ from config import (
 )
 from data import load_data
 from features import FeatureEngineer
+from mixins import LoggedTimingMixin
 from settings import TrainingSettings
 
 TEST_SIZE = 0.2
 
 
-class DataLoader:
+class DataLoader(LoggedTimingMixin):
     """Supplies the training data and the column contracts.
+
+    MRO: DataLoader -> LoggedTimingMixin -> object.
 
     Attributes:
         path: Path to the data file.
@@ -76,7 +79,8 @@ class DataLoader:
         Returns:
             A frame including the target and id columns.
         """
-        return load_data(self.path)
+        with self.timed("load"):
+            return load_data(self.path)
 
     def split(
         self, df: pd.DataFrame

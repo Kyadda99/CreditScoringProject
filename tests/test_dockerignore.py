@@ -18,6 +18,14 @@ def test_build_context_excludes_models_and_secrets() -> None:
     assert {"models/", "deploy/k8s/overlays/*/secret.env", ".env"} <= _patterns()
 
 
+def test_build_context_excludes_tls_material() -> None:
+    assert {
+        "deploy/k8s/tls/",
+        "deploy/k8s/overlays/*/tls.crt",
+        "deploy/k8s/overlays/*/tls.key",
+    } <= _patterns()
+
+
 def test_build_context_excludes_nested_caches_and_scratch() -> None:
     """A bare `__pycache__/` matches only at the context root."""
     assert {"**/__pycache__/", "**/*.pyc", ".superpowers/", "build/"} <= _patterns()

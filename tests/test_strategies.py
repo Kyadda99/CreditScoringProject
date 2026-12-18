@@ -11,6 +11,8 @@ from strategies import (
     ESTIMATOR_STRATEGIES,
     IMBALANCE_STRATEGIES,
     KNN_MAX_ROWS,
+    EstimatorStrategy,
+    ImbalanceStrategy,
     get_estimator_strategy,
     get_imbalance_strategy,
 )
@@ -191,3 +193,19 @@ def test_new_family_parameters_are_pinned() -> None:
     assert bagging.estimator.min_samples_leaf == 20
     assert bagging.estimator.max_features is None
     assert bagging.estimator.random_state == RANDOM_STATE
+
+
+def test_incomplete_estimator_strategy_cannot_be_instantiated() -> None:
+    class NoBuild(EstimatorStrategy):
+        name = "no-build"
+
+    with pytest.raises(TypeError, match="abstract"):
+        NoBuild()  # type: ignore[abstract]
+
+
+def test_incomplete_imbalance_strategy_cannot_be_instantiated() -> None:
+    class NoSampler(ImbalanceStrategy):
+        name = "no-sampler"
+
+    with pytest.raises(TypeError, match="abstract"):
+        NoSampler()  # type: ignore[abstract]

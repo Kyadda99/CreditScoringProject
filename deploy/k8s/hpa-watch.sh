@@ -4,8 +4,9 @@
 # Run it beside the load generator:
 #
 #     deploy/k8s/hpa-watch.sh 120 10 > hpa-trace.txt &
+#     REQUESTS_CA_BUNDLE=deploy/k8s/tls/ca.crt \
 #     uv run --group load locust -f tests/load/locustfile.py \
-#         --host http://credit-dev.localtest.me \
+#         --host https://credit-dev.localtest.me \
 #         --headless --users 120 --spawn-rate 10 --run-time 4m
 #
 # Usage: deploy/k8s/hpa-watch.sh [SAMPLES] [INTERVAL_SECONDS] [OVERLAY]

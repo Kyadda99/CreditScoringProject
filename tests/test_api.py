@@ -350,3 +350,29 @@ def test_startup_fails_loudly_when_the_artifact_is_absent(
     with pytest.raises(FileNotFoundError), TestClient(app_module.app):
         pass
     get_settings.cache_clear()
+
+
+def test_v1_score_matches_score(client: TestClient) -> None:
+    payload = {"AMT_INCOME_TOTAL": 202500.0, "AMT_CREDIT": 406597.5}
+    plain = client.post("/score", json=payload)
+    versioned = client.post("/v1/score", json=payload)
+    assert plain.status_code == versioned.status_code == 200
+    assert versioned.json() == plain.json()
+    assert "X-Cache" in versioned.headers
+
+
+def test_v1_score_validates_like_score(client: TestClient) -> None:
+    assert client.post("/v1/score", json={"NO_SUCH_COLUMN": 1}).status_code == 422
+
+
+def test_openapi_lists_both_paths_with_unique_operation_ids(
+    client: TestClient,
+) -> None:
+    paths = client.get("/openapi.json").json()["paths"]
+    assert {"/score", "/v1/score", "/score/batch", "/v1/score/batch"} <= set(paths)
+    ids = [op["operationId"] for item in paths.values() for op in item.values()]
+    assert len(ids) == len(set(ids))
+
+
+def test_health_is_not_versioned(client: TestClient) -> None:
+    assert client.get("/v1/health").status_code == 404

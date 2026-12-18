@@ -18,9 +18,9 @@ from download_data import sha256_file
 from nn.documents_data import (
     DOCUMENT_CLASSES,
     PARQUET_FILES,
-    PREPROCESS_SIZE,
     count_documents,
 )
+from nn.image_model import PREPROCESS_SIZE
 
 RECORDED_PER_CLASS = {"train": 385, "val": 99, "test": 100}
 EXPECTED_TEST_SET_SHA256 = (

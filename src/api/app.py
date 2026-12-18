@@ -1,4 +1,4 @@
-"""Scoring service: /health and /score.
+"""Scoring service: /health, and /score with its /v1 twin.
 
 The model is loaded once in `lifespan` and held on `app.state`.
 """
@@ -12,7 +12,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import APIRouter, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
@@ -40,6 +40,9 @@ logging.basicConfig(
 )
 
 logger = logging.getLogger(__name__)
+
+API_V1_PREFIX = "/v1"
+"""Version prefix; the unprefixed scoring paths stay as they are."""
 
 
 @asynccontextmanager
@@ -116,6 +119,8 @@ app.add_middleware(RequestContextMiddleware)
 
 app.add_exception_handler(RequestValidationError, validation_error_handler)
 
+scoring = APIRouter()
+
 
 @app.get("/health", response_model=HealthResponse)
 async def health() -> HealthResponse:
@@ -158,7 +163,7 @@ async def _score_off_the_loop(
         raise HTTPException(status_code=500, detail="Scoring failed.") from None
 
 
-@app.post("/score", response_model=ScoreResponse)
+@scoring.post("/score", response_model=ScoreResponse)
 async def score(
     payload: ScoreRequest,  # type: ignore[valid-type]
     request: Request,
@@ -202,20 +207,7 @@ async def score(
     )
 
 
-def main() -> None:
-    """Run the service locally."""
-    import os
-
-    import uvicorn
-
-    uvicorn.run(
-        "api.app:app",
-        host="0.0.0.0",  # noqa: S104 - container must listen beyond localhost
-        port=int(os.environ.get("PORT", "8080")),
-    )
-
-
-@app.post("/score/batch", response_model=BatchScoreResponse)
+@scoring.post("/score/batch", response_model=BatchScoreResponse)
 async def score_batch(
     payload: BatchScoreRequest, request: Request
 ) -> BatchScoreResponse:
@@ -262,3 +254,21 @@ async def score_batch(
 
     results = await asyncio.gather(*(one(a) for a in payload.applications))
     return BatchScoreResponse(results=list(results))
+
+
+# Routes are copied at include time, so this follows every handler.
+app.include_router(scoring)
+app.include_router(scoring, prefix=API_V1_PREFIX)
+
+
+def main() -> None:
+    """Run the service locally."""
+    import os
+
+    import uvicorn
+
+    uvicorn.run(
+        "api.app:app",
+        host="0.0.0.0",  # noqa: S104 - container must listen beyond localhost
+        port=int(os.environ.get("PORT", "8080")),
+    )

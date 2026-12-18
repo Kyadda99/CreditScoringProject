@@ -36,6 +36,8 @@ curl -X POST https://credit-scoring-api-150613394923.europe-central2.run.app/sco
   imputes the rest. Unknown fields, `Infinity` and out-of-range flags are
   rejected with `422`.
 - `POST /score/batch` takes `{"applications": [...]}` with up to 100 items.
+- The API is versioned: `/v1/score` and `/v1/score/batch` answer exactly as
+  `/score` and `/score/batch`, which stay unchanged. `/health` has no version.
 - The interactive OpenAPI page is at
   [`/docs`](https://credit-scoring-api-150613394923.europe-central2.run.app/docs).
 - **The first call after a quiet period takes about 7–12 s.** The service
@@ -225,10 +227,12 @@ If the last one fails, CD rolls traffic back to the revisions that served
 before the move. The manual command is in the runbook.
 
 The model is promoted separately from the code. A version gets the
-`@production` alias in the MLflow registry. Its bundle is uploaded to
-`gs://<bucket>/<version>/pipeline.joblib`, and `deploy/model-version` is set
-to that version and committed. CD refuses to deploy a version whose bundle is
-not in the bucket.
+`@production` alias in the MLflow registry. `uv run cs-publish-model`, on the
+machine that holds the registry and with the gcloud CLI signed in, exports
+that version, uploads it to `gs://<bucket>/<version>/pipeline.joblib` (never
+over an object with other bytes) and writes the version to
+`deploy/model-version`, which is then committed. CD refuses to deploy a
+version whose bundle is not in the bucket.
 
 ## Run it locally
 
@@ -295,10 +299,16 @@ model at `models/pipeline.joblib` (from `cs-export`, or
 
 ```bash
 deploy/kind/bootstrap.sh            # cluster, ingress-nginx, metrics-server
-deploy/k8s/deploy.sh dev            # build, side-load, sync the model, apply, roll out
-deploy/k8s/smoke.sh http://credit-dev.localtest.me credit-dev.localtest.me
+deploy/k8s/deploy.sh dev            # TLS certificate, build, side-load, sync the model, apply, roll out
+SMOKE_CACERT=deploy/k8s/tls/ca.crt \
+  deploy/k8s/smoke.sh https://credit-dev.localtest.me credit-dev.localtest.me
 deploy/k8s/operations-demo.sh dev   # rolling update, rollback, scaling, slow start
 ```
+
+The Ingress serves HTTPS in both overlays. `deploy/k8s/tls.sh` creates a
+local CA, limited to names under `localtest.me`, and one certificate per
+overlay; all of them are gitignored. Plain HTTP answers `308` to the same path
+on HTTPS, and the smoke test checks that.
 
 ## Neural networks
 
@@ -466,7 +476,7 @@ whether Redis answers.
 
 On kind, `deploy/k8s/deploy.sh dev` also builds the job image, copies
 `models/nn/*.pt` to the node and rolls out `nn-api` and `nn-worker`, reachable
-at `http://nn-dev.localtest.me`. Without the bundles it scales the worker to 0
+at `https://nn-dev.localtest.me`. Without the bundles it scales the worker to 0
 and still deploys `/score`.
 
 ## Tests
@@ -495,7 +505,7 @@ uv run pytest
 - Neural-network tests run on the CPU with tiny generated images and texts and
   random weights. None of them downloads data or pretrained weights.
 - Load test:
-  `uv run --group load locust -f tests/load/locustfile.py --host http://credit-dev.localtest.me`.
+  `REQUESTS_CA_BUNDLE=deploy/k8s/tls/ca.crt uv run --group load locust -f tests/load/locustfile.py --host https://credit-dev.localtest.me`.
   `CS_LOAD_REPEAT_RATE` sets the share of repeated payloads, which is the
   cache hit rate.
 
@@ -563,18 +573,23 @@ Where each of the four micro-credentials is shown in this repository.
 | [`tests/`](tests/) | pytest suite, [`tests/integration/`](tests/integration/), [`tests/load/`](tests/load/) |
 | [`Dockerfile`](Dockerfile) | Multi-stage build: `serve`, `trainer` and `nn-serve` targets |
 | [`docker-compose.yml`](docker-compose.yml) | `serve`, `train` and `nn` profiles on one network; api settings in [`deploy/compose/api.env`](deploy/compose/api.env) |
-| [`deploy/RUNBOOK.md`](deploy/RUNBOOK.md) | Docker and kubectl operations with measured output: build time, image size, stop vs kill, exec, cp, port-forward, teardown |
+| [`deploy/RUNBOOK.md`](deploy/RUNBOOK.md) | Docker and kubectl operations with measured output: build time, image size, stop vs kill, exec, cp, port-forward, teardown; Cloud Run manual rollback |
 | [`deploy/k8s/`](deploy/k8s/) | Kustomize base plus `dev` / `prod` overlays, operations scripts |
+| [`deploy/k8s/tls.sh`](deploy/k8s/tls.sh) | Local CA and per-overlay certificates for the Ingress |
 | [`deploy/cloudrun/deploy.sh`](deploy/cloudrun/deploy.sh) | Cloud Run deploy: tagged revision with no traffic |
+| [`deploy/cloudrun/traffic.sh`](deploy/cloudrun/traffic.sh) | Records the serving split CD rolls back to; manual rollback in the runbook |
 | [`deploy/model-version`](deploy/model-version) | Registry version that serves in production |
+| [`src/publish.py`](src/publish.py) | `cs-publish-model`: uploads the `@production` bundle and sets `deploy/model-version` |
+| [`scripts/ci_summary.py`](scripts/ci_summary.py) | Step summaries: test counts, coverage, Locust, dependency audit |
+| [`scripts/measure_pools.py`](scripts/measure_pools.py) | Sequential vs thread pool vs process pool timings |
 | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | CI: lint and tests, image build, compose integration, kind + Locust gate |
 | [`.github/workflows/cd.yml`](.github/workflows/cd.yml) | CD: Workload Identity Federation, smoke-gated traffic move |
 
 ## Known limitations
 
-- **The model upload to Cloud Storage is manual.** The training flow exports
-  the bundle; a person uploads it and bumps `deploy/model-version`. CD
-  checks that the bundle is in the bucket before it deploys.
+- **Publishing a model needs the laptop.** The MLflow registry is local, so
+  `cs-publish-model` runs there, not in CD; committing
+  `deploy/model-version` is still a person's step.
 - **No Redis on Cloud Run** (cost and networking). The cache is shown in
   compose and on kind.
 - **The scoring image is 857 MB** (219 MB compressed). Every cold start pays for it. It was

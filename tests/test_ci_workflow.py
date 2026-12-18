@@ -180,6 +180,10 @@ def test_all_groups_audit_only_reports() -> None:
     assert "--no-group" not in step["run"]
 
 
+def test_all_groups_audit_still_reports_when_the_blocking_one_fails() -> None:
+    assert _step_by_id(_audit_job(), "all")["if"] == "${{ !cancelled() }}"
+
+
 def test_audit_pins_a_uv_that_has_audit() -> None:
     (setup,) = [
         s for s in _audit_job()["steps"] if "astral-sh/setup-uv" in s.get("uses", "")
@@ -304,3 +308,26 @@ def test_build_summary_reports_both_images() -> None:
 def test_audit_report_keeps_the_result_line(step_id: str) -> None:
     """`uv audit` prints its `Found ...` line on stderr."""
     assert "2>&1 | tee" in _step_by_id(_audit_job(), step_id)["run"]
+
+
+def _step_index(job: dict[str, Any], fragment: str) -> int:
+    for index, step in enumerate(job["steps"]):
+        if fragment in str(step.get("run", "")) or fragment == step.get("name"):
+            return index
+    raise AssertionError(f"no step matches {fragment!r}")
+
+
+def test_kind_job_issues_tls_before_apply(kind_job: dict[str, Any]) -> None:
+    assert _step_index(kind_job, "deploy/k8s/tls.sh dev") < _step_index(
+        kind_job, "Apply the dev overlay"
+    )
+
+
+def test_kind_job_smoke_and_load_use_https(kind_job: dict[str, Any]) -> None:
+    smoke = _step(kind_job, "Smoke test")
+    assert "https://credit-dev.localtest.me credit-dev.localtest.me" in smoke["run"]
+    assert smoke["env"]["SMOKE_CACERT"] == "deploy/k8s/tls/ca.crt"
+
+    load = _step(kind_job, "Load test")
+    assert "--host https://credit-dev.localtest.me" in load["run"]
+    assert load["env"]["REQUESTS_CA_BUNDLE"] == "deploy/k8s/tls/ca.crt"

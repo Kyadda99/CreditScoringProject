@@ -1,4 +1,4 @@
-# Build stage: uv resolves dependencies from uv.lock into a venv.
+# Dependency stage: uv resolves the dependencies from uv.lock into a venv.
 FROM python:3.12-slim AS builder
 
 # Pinned version, not `latest`: this tool materialises the dependency graph,
@@ -41,24 +41,30 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     fi; \
     uv sync --locked --no-default-groups --no-install-project
 
+# Project stage: the code alone, installed beside the venv rather than into
+# it, so a code change rewrites a few hundred kB and the venv layer the
+# runtime copies stays cached.
+FROM builder AS project
+
 COPY pyproject.toml uv.lock README.md ./
 COPY src/ ./src/
 
-# --no-editable: uv installs the project as editable by default, pointing at
-# /build/src, which the runtime stage does not have: "No module named api".
+# --no-deps: the dependencies are already in /opt/venv.
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=secret,id=ca-bundle,target=/run/secrets/ca-bundle.pem \
     if [ -s /run/secrets/ca-bundle.pem ]; then \
         export SSL_CERT_FILE=/run/secrets/ca-bundle.pem; \
     fi; \
-    uv sync --locked --no-default-groups --no-editable
+    uv pip install --python /opt/venv/bin/python --no-deps --target /opt/project .
 
 # Runtime stage: the venv and the code only. No uv; it cost 55 MB.
 FROM python:3.12-slim AS serve
 
 COPY --from=builder /opt/venv /opt/venv
+COPY --from=project /opt/project /opt/project
 
 ENV PATH="/opt/venv/bin:$PATH" \
+    PYTHONPATH=/opt/project \
     PYTHONUNBUFFERED=1 \
     PORT=8080
 

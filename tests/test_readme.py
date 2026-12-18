@@ -137,3 +137,54 @@ def test_readme_states_promotion_rules() -> None:
     for needle in ("`dev`", "`production`", "`main`", "deploy/model-version"):
         assert needle in rules, needle
     assert "rolls traffic back" in rules
+
+
+def test_no_tracked_file_uses_the_plain_http_cluster_urls() -> None:
+    """The Ingress redirects plain HTTP, so these URLs only answer 308."""
+    pattern = re.compile(r"http://(credit|nn)-(dev|prod)\.localtest\.me")
+    suffixes = {".md", ".py", ".sh", ".yml", ".yaml"}
+    offenders = []
+    for name in sorted(_tracked_files()):
+        path = PROJECT_ROOT / name
+        if not path.is_file() or path.suffix not in suffixes:
+            continue
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if "expects a redirect to https" in line:
+                continue
+            offenders += [f"{name}: {m.group(0)}" for m in pattern.finditer(line)]
+    assert offenders == []
+
+
+def test_runbook_smoke_transcript_shows_https_and_the_redirect() -> None:
+    runbook = (PROJECT_ROOT / "deploy" / "RUNBOOK.md").read_text(encoding="utf-8")
+    assert "smoke.sh https://credit-dev.localtest.me" in runbook
+    assert "308 https://credit-dev.localtest.me/health" in runbook
+
+
+def test_where_things_are_lists_the_deployment_and_timing_tools() -> None:
+    readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
+    table = readme.split("## Where things are", 1)[1].split("\n## ", 1)[0]
+    for path in (
+        "deploy/cloudrun/traffic.sh",
+        "deploy/k8s/tls.sh",
+        "scripts/ci_summary.py",
+        "scripts/measure_pools.py",
+        "src/publish.py",
+    ):
+        assert f"[`{path}`]({path})" in table, path
+
+
+def test_runbook_intro_says_the_cloud_run_section_is_commands_only() -> None:
+    runbook = (PROJECT_ROOT / "deploy" / "RUNBOOK.md").read_text(encoding="utf-8")
+    intro = runbook.split("\n## ", 1)[0]
+    assert "Cloud Run" in intro
+
+
+def test_where_things_are_points_to_the_manual_rollback() -> None:
+    readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
+    row = next(
+        line
+        for line in readme.splitlines()
+        if line.startswith("| [`deploy/RUNBOOK.md`]")
+    )
+    assert "Cloud Run" in row

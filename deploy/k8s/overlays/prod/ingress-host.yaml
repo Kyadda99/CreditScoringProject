@@ -4,6 +4,10 @@ kind: Ingress
 metadata:
   name: api
 spec:
+  tls:
+    - hosts:
+        - credit-prod.localtest.me
+      secretName: api-tls
   rules:
     - host: credit-prod.localtest.me
       http:

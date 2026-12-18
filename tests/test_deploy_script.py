@@ -34,7 +34,7 @@ def _deploy(tmp_path: Path, bundles: tuple[str, ...]) -> tuple[int, str, list[st
     shutil.copytree(
         PROJECT_ROOT / "deploy",
         repo / "deploy",
-        ignore=shutil.ignore_patterns("secret.env"),
+        ignore=shutil.ignore_patterns("secret.env", "tls.crt", "tls.key", "tls"),
     )
     (repo / "models" / "nn").mkdir(parents=True)
     (repo / "models" / "pipeline.joblib").write_bytes(b"model")

@@ -34,6 +34,8 @@ if [ ! -f "$SECRET_ENV" ]; then
   printf 'REDIS_PASSWORD=%s\n' "$(openssl rand -hex 24)" > "$SECRET_ENV"
 fi
 
+"$REPO_ROOT/deploy/k8s/tls.sh" "$OVERLAY"
+
 # uv inside the build cannot verify the intercepted TLS without the machine's
 # CA bundle. Same convention as `CS_CA_BUNDLE` in docker-compose.yml.
 CA_BUNDLE="${CS_CA_BUNDLE:-${SSL_CERT_FILE:-$HOME/.ssl/cacert.pem}}"
@@ -97,5 +99,5 @@ echo
 k_value -n "$NAMESPACE" get deploy,svc,ingress,hpa
 echo
 echo "== try it"
-echo "   curl -s http://credit-$OVERLAY.localtest.me/health"
-echo "   curl -s http://nn-$OVERLAY.localtest.me/health"
+echo "   curl -s --cacert deploy/k8s/tls/ca.crt https://credit-$OVERLAY.localtest.me/health"
+echo "   curl -s --cacert deploy/k8s/tls/ca.crt https://nn-$OVERLAY.localtest.me/health"

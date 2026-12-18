@@ -4,6 +4,9 @@ Each command comes with trimmed real output and one line on what it shows.
 Measured on 2026-12-16 on a Windows 11 laptop with Docker Desktop
 (Engine 28.3.3) and the local kind cluster from `deploy/kind/bootstrap.sh`.
 
+The Cloud Run section at the end lists commands only; CD runs them, and its
+step summary records the output.
+
 On a machine whose TLS is intercepted, builds need the CA bundle as a secret
 (see the `Dockerfile` header): `--secret id=ca-bundle,src=$HOME/.ssl/cacert.pem`.
 It is left out of the commands below for brevity.
@@ -32,25 +35,28 @@ time docker build --target serve -t credit-scoring/api:local .  # a cold build
 
 echo "" >> src/api/__init__.py           # a source change
 time docker build --progress=plain --target serve -t credit-scoring/api:local .
-# 34.3 s
-# #10 [builder 4/7] RUN ... uv sync --locked --no-default-groups --no-install-project
-# #10 CACHED
-# #12 [builder 6/7] COPY src/ ./src/
-# #17 exporting layers 17.7s done
+# 5 s (2 s on a repeat); 36 s before the project stage was split off (2026-12-17)
+# #14 [serve 2/5] COPY --from=builder /opt/venv /opt/venv
+# #14 CACHED
+# #18 exporting layers 0.2s done
 git checkout src/api/__init__.py
 
 time docker build --target serve -t credit-scoring/api:local .
 # 6.7 s with nothing changed
 ```
 
-The dependency layer comes before `COPY src/`, so a code change leaves it
-`CACHED`. Most of the warm build is exporting the rewritten 503 MB venv layer.
+The dependencies live in the `builder` stage, which never sees `src/`; the
+code is installed by the `project` stage into `/opt/project`, outside the
+venv. A code change therefore leaves the 502 MB venv layer `CACHED` and
+rewrites only the 1.7 MB project layer. Before the split, `uv sync
+--no-editable` reinstalled the project into the venv, and 19.7 s of a 36 s
+warm build went to exporting the rewritten venv layer.
 `--no-cache` is not a warm-build test: it also bypasses the uv cache mount.
 
 ### Image size per stage
 
 ```bash
-for t in builder serve trainer nn-serve; do
+for t in builder project serve trainer nn-serve; do
   docker build --target $t -t credit-scoring/stage:$t .
 done
 docker image ls credit-scoring/stage
@@ -58,11 +64,15 @@ docker image ls credit-scoring/stage
 # credit-scoring/stage   nn-serve   2.07GB
 # credit-scoring/stage   trainer    1.7GB
 # credit-scoring/stage   serve      857MB
-# credit-scoring/stage   builder    937MB
+# credit-scoring/stage   project    936MB
+# credit-scoring/stage   builder    927MB
 ```
 
-`serve` is `builder` without uv, the build tree and the build-only layers:
-80 MB less for the same venv. `trainer` adds mlflow and kagglehub; `nn-serve`
+`builder` and `project` re-measured on 2026-12-17 after the split; `trainer`
+and `nn-serve` are from 2026-12-16.
+
+`serve` is `project` without uv, the build tree and the build-only layers:
+79 MB less for the same venv and code. `trainer` adds mlflow and kagglehub; `nn-serve`
 adds CPU-only PyTorch.
 
 ### Layers
@@ -75,7 +85,8 @@ docker history --format '{{.Size}}\t{{.CreatedBy}}' credit-scoring/api:local
 # 73.7kB  RUN /bin/sh -c useradd --create-home --uid 1000 app && chown -R app:app /app
 # 8.19kB  WORKDIR /app
 # 0B      ENV PATH=/opt/venv/bin:...
-# 503MB   COPY /opt/venv /opt/venv
+# 1.68MB  COPY /opt/project /opt/project
+# 502MB   COPY /opt/venv /opt/venv
 # 0B      CMD ["python3"]                       <- python:3.12-slim from here down
 # 41.4MB  RUN /bin/sh -c set -eux; ... apt-get install ...
 ```
@@ -121,7 +132,7 @@ A command inside the running container: what the process actually sees
 (its environment from `deploy/compose/api.env`, the mounted model, the user).
 
 ```bash
-docker cp credit-scoring-api-1:/opt/venv/lib/python3.12/site-packages/api/schemas.py /tmp/schemas.py
+docker cp credit-scoring-api-1:/opt/project/api/schemas.py /tmp/schemas.py
 echo "hello from host" > note.txt
 docker cp ./note.txt credit-scoring-api-1:/tmp/note.txt
 docker exec credit-scoring-api-1 cat /tmp/note.txt
@@ -210,17 +221,23 @@ by its cluster DNS name, the path another pod takes. No Ingress is involved.
 (Run without a terminal, use `-i` instead of `-it`.)
 
 ```bash
-deploy/k8s/smoke.sh http://credit-dev.localtest.me credit-dev.localtest.me
-# == waiting up to 120s for http://credit-dev.localtest.me/health
+SMOKE_CACERT=deploy/k8s/tls/ca.crt \
+  deploy/k8s/smoke.sh https://credit-dev.localtest.me credit-dev.localtest.me
+# == waiting up to 120s for https://credit-dev.localtest.me/health
 #    {"status":"ok"}
-# == POST http://credit-dev.localtest.me/score
+# == GET http://credit-dev.localtest.me/health expects a redirect to https
+#    308 https://credit-dev.localtest.me/health
+# == POST https://credit-dev.localtest.me/score
 #    HTTP 200 {"probability":0.14004893600940704,"decision":true,"threshold":0.08375253528356552}
 # == smoke test passed
 ```
 
 The same service from outside, through the Ingress controller and the host
-name. When the inside check passes and this one fails, the fault is in the
-Ingress, not in the pods.
+name, over HTTPS with the certificate `tls.sh` issued; plain HTTP answers with
+a 308 redirect. When the inside check passes and this one fails, the fault is
+in the Ingress, not in the pods. On this laptop Avast re-signs local HTTPS, so
+the transcript above was recorded from a container on Docker's VM
+(`docker run --rm --network host` with the repo mounted).
 
 ### Interactive access
 

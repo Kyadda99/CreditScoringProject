@@ -10,13 +10,14 @@ Usage:
 
 from __future__ import annotations
 
-import hashlib
 import io
 import logging
+import os
 import shutil
 import sys
 import urllib.request
 from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -25,7 +26,7 @@ from PIL import Image
 
 from config import DOCUMENTS_DIR, RANDOM_STATE, RVL_CDIP_DIR
 from download_data import sha256_file
-from nn.image_model import PREPROCESS_SIZE, resize_short_side
+from nn.page_hashes import hash_file
 
 logger = logging.getLogger(__name__)
 
@@ -92,14 +93,7 @@ def _split_files(source: Path, source_split: str) -> list[Path]:
     return files
 
 
-def _pixel_hash(data: bytes) -> str:
-    """Hash the decoded grayscale pixels, so re-encoded copies still match."""
-    with Image.open(io.BytesIO(data)) as image:
-        gray = image.convert("L")
-        return hashlib.sha256(f"{gray.size}".encode() + gray.tobytes()).hexdigest()
-
-
-def _excluded_rows(source: Path) -> dict[str, set[int]]:
+def _excluded_rows(source: Path, workers: int | None = None) -> dict[str, set[int]]:
     """Find duplicate images across and within the source splits.
 
     The mirror holds a few pages many times over, sometimes in two splits and
@@ -108,29 +102,39 @@ def _excluded_rows(source: Path) -> dict[str, set[int]]:
     never holds a test image. Every copy of a page seen with two labels is
     excluded.
 
+    Decoding is CPU-bound and every file is independent, so files are hashed
+    in a process pool; the results are merged in the sequential order.
+
+    Args:
+        source: Folder with the parquet files.
+        workers: Processes; `1` hashes inline. Defaults to one per file, up
+            to the CPU count.
+
     Returns:
         Row ids to skip, keyed by source split name.
     """
-    import pyarrow.parquet as pq
+    order = ("test", "validation", "train")
+    files = [(split, path) for split in order for path in _split_files(source, split)]
+    paths = [path for _, path in files]
+    if workers is None:
+        workers = min(len(paths), os.cpu_count() or 1)
+    if workers == 1:
+        hashed = [hash_file(path) for path in paths]
+    else:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            hashed = list(pool.map(hash_file, paths))
 
     first: dict[str, tuple[str, int]] = {}
     labels: dict[str, set[int]] = defaultdict(set)
     rows_by_hash: dict[str, list[tuple[str, int]]] = defaultdict(list)
-    for source_split in ("test", "validation", "train"):
-        row = 0
-        for path in _split_files(source, source_split):
-            for batch in pq.ParquetFile(path).iter_batches(
-                batch_size=256, columns=["image", "label"]
-            ):
-                cells = batch.column("image").to_pylist()
-                for cell, label in zip(
-                    cells, batch.column("label").to_pylist(), strict=True
-                ):
-                    digest = _pixel_hash(cell["bytes"])
-                    first.setdefault(digest, (source_split, row))
-                    labels[digest].add(label)
-                    rows_by_hash[digest].append((source_split, row))
-                    row += 1
+    row_in_split: dict[str, int] = defaultdict(int)
+    for (source_split, _), rows in zip(files, hashed, strict=True):
+        for digest, label in rows:
+            row = row_in_split[source_split]
+            first.setdefault(digest, (source_split, row))
+            labels[digest].add(label)
+            rows_by_hash[digest].append((source_split, row))
+            row_in_split[source_split] += 1
 
     excluded: dict[str, set[int]] = defaultdict(set)
     for digest, rows in rows_by_hash.items():
@@ -197,6 +201,10 @@ def _plan_split(
 def _write_split(plan: _SplitPlan, out_dir: Path, source_split: str) -> None:
     """Write the planned images as PNGs under `out_dir/<class>/`."""
     import pyarrow.parquet as pq
+
+    # Imported here: it pulls in torch, and the module must stay torch-free
+    # because process-pool workers re-import the entry module.
+    from nn.image_model import PREPROCESS_SIZE, resize_short_side
 
     if out_dir.exists():
         shutil.rmtree(out_dir)
@@ -268,13 +276,41 @@ def prepare_documents(
     return dest
 
 
-def download(dest: Path = RVL_CDIP_DIR) -> Path:
+def _fetch(name: str, expected: str, dest: Path, base: str) -> None:
+    """Download one parquet file unless it is present with the pinned hash.
+
+    Raises:
+        OSError: When the download does not have the pinned SHA-256; the
+            target is left untouched.
+    """
+    target = dest / name
+    if target.exists() and sha256_file(target) == expected:
+        logger.info("Already present: %s", name)
+        return
+    logger.info("Downloading %s ...", name)
+    partial = target.with_suffix(".part")
+    with urllib.request.urlopen(
+        f"{base}/data/{name}", timeout=DOWNLOAD_TIMEOUT
+    ) as response:
+        with partial.open("wb") as out:
+            shutil.copyfileobj(response, out, length=1024**2)
+    actual = sha256_file(partial)
+    if actual != expected:
+        partial.unlink()
+        raise OSError(f"{name}: expected sha256 {expected}, got {actual}")
+    partial.replace(target)
+
+
+def download(dest: Path = RVL_CDIP_DIR, workers: int = 4) -> Path:
     """Download the mirror's parquet files at the pinned revision.
 
-    A file already present with the pinned SHA-256 is not fetched again.
+    A file already present with the pinned SHA-256 is not fetched again. The
+    files are fetched in a thread pool: the time goes to the network, not to
+    Python.
 
     Args:
         dest: Folder for the parquet files.
+        workers: Files fetched at once.
 
     Returns:
         `dest`.
@@ -282,8 +318,9 @@ def download(dest: Path = RVL_CDIP_DIR) -> Path:
     Raises:
         ValueError: When `dest` holds parquet files of another revision, which
             `prepare_documents` would otherwise read as extra shards.
-        OSError: When a downloaded file does not have the pinned SHA-256; the
-            target is left untouched.
+        OSError: When a downloaded file does not have the pinned SHA-256,
+            raised after the other files finish; that target is left
+            untouched.
     """
     dest.mkdir(parents=True, exist_ok=True)
     unknown = sorted(
@@ -294,23 +331,13 @@ def download(dest: Path = RVL_CDIP_DIR) -> Path:
             f"Remove parquet files not in this revision from {dest}: {unknown}"
         )
     base = f"https://huggingface.co/datasets/{HF_REPOSITORY}/resolve/{HF_REVISION}"
-    for name, expected in PARQUET_FILES.items():
-        target = dest / name
-        if target.exists() and sha256_file(target) == expected:
-            logger.info("Already present: %s", name)
-            continue
-        logger.info("Downloading %s ...", name)
-        partial = target.with_suffix(".part")
-        with urllib.request.urlopen(
-            f"{base}/data/{name}", timeout=DOWNLOAD_TIMEOUT
-        ) as response:
-            with partial.open("wb") as out:
-                shutil.copyfileobj(response, out, length=1024**2)
-        actual = sha256_file(partial)
-        if actual != expected:
-            partial.unlink()
-            raise OSError(f"{name}: expected sha256 {expected}, got {actual}")
-        partial.replace(target)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [
+            pool.submit(_fetch, name, expected, dest, base)
+            for name, expected in PARQUET_FILES.items()
+        ]
+    for future in futures:
+        future.result()
     return dest
 
 

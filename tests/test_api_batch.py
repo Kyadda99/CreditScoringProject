@@ -45,3 +45,11 @@ def test_batch_emits_one_prediction_event_per_application(
         if line.startswith("{")
     ]
     assert sum(e["event"] == "prediction" for e in events) == 3
+
+
+def test_v1_batch_matches_batch(client: TestClient) -> None:
+    body = {"applications": [{"AMT_INCOME_TOTAL": 100000.0}, {}]}
+    plain = client.post("/score/batch", json=body)
+    versioned = client.post("/v1/score/batch", json=body)
+    assert plain.status_code == versioned.status_code == 200
+    assert versioned.json() == plain.json()

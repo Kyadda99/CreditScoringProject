@@ -16,6 +16,9 @@ build/
 .coverage
 .env
 deploy/k8s/overlays/*/secret.env
+deploy/k8s/tls/
+deploy/k8s/overlays/*/tls.crt
+deploy/k8s/overlays/*/tls.key
 tests/
 
 # Every target mounts the model at run time (compose volume, kind node,

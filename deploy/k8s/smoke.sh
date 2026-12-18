@@ -4,11 +4,14 @@
 # Usage: deploy/k8s/smoke.sh BASE_URL [HOST]
 #
 #   deploy/k8s/smoke.sh http://localhost:8080
-#   deploy/k8s/smoke.sh http://credit-dev.localtest.me credit-dev.localtest.me
+#   SMOKE_CACERT=deploy/k8s/tls/ca.crt \
+#     deploy/k8s/smoke.sh https://credit-dev.localtest.me credit-dev.localtest.me
 #
-# With HOST, the name is pinned to 127.0.0.1 so the Ingress sees the right
-# Host header without depending on DNS. SMOKE_TIMEOUT (seconds, default 120)
-# bounds the wait for /health.
+# With HOST, the name is pinned to 127.0.0.1 on the URL's port so the Ingress
+# sees the right Host header without depending on DNS; over https it also
+# checks that plain HTTP answers 308 to the same path on https. SMOKE_CACERT
+# names a CA file to verify the server with. SMOKE_TIMEOUT (seconds, default
+# 120) bounds the wait for /health.
 set -euo pipefail
 
 if [ "$#" -lt 1 ]; then
@@ -20,9 +23,17 @@ BASE_URL="${1%/}"
 HOST="${2:-}"
 TIMEOUT="${SMOKE_TIMEOUT:-120}"
 
+PORT=80
+if [[ "$BASE_URL" == https://* ]]; then
+  PORT=443
+fi
+
 curl_args=(--silent --show-error --max-time 5)
 if [ -n "$HOST" ]; then
-  curl_args+=(--resolve "$HOST:80:127.0.0.1")
+  curl_args+=(--resolve "$HOST:$PORT:127.0.0.1")
+fi
+if [ -n "${SMOKE_CACERT:-}" ]; then
+  curl_args+=(--cacert "$SMOKE_CACERT")
 fi
 
 echo "== waiting up to ${TIMEOUT}s for $BASE_URL/health"
@@ -41,6 +52,18 @@ while :; do
   sleep 3
 done
 echo "   $body"
+
+if [ -n "$HOST" ] && [ "$PORT" = 443 ]; then
+  echo "== GET http://$HOST/health expects a redirect to https"
+  redirect="$(curl --silent --max-time 5 --resolve "$HOST:80:127.0.0.1" \
+    --output /dev/null --write-out '%{http_code} %{redirect_url}' \
+    "http://$HOST/health" || true)"
+  echo "   $redirect"
+  if [ "$redirect" != "308 https://$HOST/health" ]; then
+    echo "FAIL plain HTTP did not redirect to https://$HOST/health with 308" >&2
+    exit 1
+  fi
+fi
 
 echo "== POST $BASE_URL/score"
 response="$(curl "${curl_args[@]}" --write-out '\n%{http_code}' \

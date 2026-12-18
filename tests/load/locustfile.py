@@ -1,14 +1,15 @@
 r"""Load profile for the scoring service running on the cluster.
 
-Run against the dev ingress:
+Run against the dev ingress, trusting the CA deploy/k8s/tls.sh created:
 
+    REQUESTS_CA_BUNDLE=deploy/k8s/tls/ca.crt \
     uv run --group load locust -f tests/load/locustfile.py \
-        --host http://credit-dev.localtest.me
+        --host https://credit-dev.localtest.me
 
 Headless, the steady run, writing the CSVs that get reported:
 
     uv run --group load locust -f tests/load/locustfile.py \
-        --host http://credit-dev.localtest.me \
+        --host https://credit-dev.localtest.me \
         --headless --users 20 --spawn-rate 2 --run-time 3m \
         --csv load-steady
 
