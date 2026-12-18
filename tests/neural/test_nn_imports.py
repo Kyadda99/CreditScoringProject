@@ -23,6 +23,8 @@ TRAINING_ONLY = (
     "transformers",
     "tokenizers",
     "huggingface_hub",
+    "sacrebleu",
+    "rouge_score",
 )
 
 

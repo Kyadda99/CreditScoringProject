@@ -21,6 +21,7 @@ from nn.text_data import (
     KAGGLE_FILE_SHA256,
     load_descriptions,
     split_frame,
+    title_splits,
 )
 
 RECORDED_CLASSES = {
@@ -38,6 +39,7 @@ RECORDED_CLASSES = {
     "vacation": 553,
 }
 RECORDED_SPLIT_SIZES = {"train": 80013, "val": 17146, "test": 17146}
+RECORDED_TITLE_SPLIT_SIZES = {"train": 80006, "val": 17145, "test": 17145}
 EXPECTED_TEST_SET_SHA256 = (
     "48256c8fbcbae9110ecbcd7ed5e708d0c022c9f33b0f564b747bbbd00a470b05"
 )
@@ -79,6 +81,11 @@ def test_descriptions_carry_no_dated_prefix_or_markup(
 
 def test_splits_have_the_recorded_sizes(splits: dict[str, pd.DataFrame]) -> None:
     assert {name: len(part) for name, part in splits.items()} == RECORDED_SPLIT_SIZES
+
+
+def test_title_splits_have_the_recorded_sizes() -> None:
+    sizes = {name: len(part) for name, part in title_splits(DESCRIPTIONS_PATH).items()}
+    assert sizes == RECORDED_TITLE_SPLIT_SIZES
 
 
 def test_splits_share_no_text(splits: dict[str, pd.DataFrame]) -> None:

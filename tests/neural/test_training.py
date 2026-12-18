@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from unittest import mock
 
@@ -12,11 +13,14 @@ from torch import Tensor, nn
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 from torch.utils.data import DataLoader, TensorDataset
 
+from nn import training
 from nn.training import (
     MACRO_F1,
+    PERPLEXITY,
     EarlyStopping,
     EpochRecord,
     ValidationMetric,
+    _row_weight,
     balanced_class_weights,
     classification_scores,
     evaluate,
@@ -28,6 +32,7 @@ from nn.training import (
     plot_history_overlay,
     plot_learning_curves,
     predict,
+    validate,
     write_test_report,
 )
 
@@ -595,3 +600,113 @@ def test_overlay_rejects_a_best_epoch_outside_its_history(tmp_path: Path) -> Non
         plot_history_overlay(
             {"a": _history()}, tmp_path / "d.png", best_epochs={"a": 7}
         )
+
+
+class _TinyLM(nn.Module):
+    """Returns `(batch, vocab, length)` logits, like the sequence wrappers."""
+
+    VOCAB = 7
+
+    def __init__(self) -> None:
+        super().__init__()
+        torch.manual_seed(0)
+        self.embed = nn.Embedding(self.VOCAB, self.VOCAB)
+
+    def forward(self, ids: Tensor) -> Tensor:
+        return self.embed(ids).transpose(1, 2)
+
+
+def _sequence_rows() -> list[tuple[Tensor, Tensor]]:
+    lengths = [2, 5, 3, 4, 1, 5]
+    rows = []
+    for row, length in enumerate(lengths):
+        ids = torch.full((5,), 0, dtype=torch.long)
+        ids[:length] = torch.arange(length) % _TinyLM.VOCAB + 1
+        targets = torch.full((5,), -100, dtype=torch.long)
+        targets[:length] = (torch.arange(length) + row) % _TinyLM.VOCAB
+        rows.append((ids, targets))
+    return rows
+
+
+def _sequence_loader(batch_size: int) -> DataLoader:
+    rows = _sequence_rows()
+    dataset = TensorDataset(
+        torch.stack([ids for ids, _ in rows]), torch.stack([t for _, t in rows])
+    )
+    return DataLoader(dataset, batch_size=batch_size)
+
+
+def test_row_weight_counts_only_non_ignored_targets() -> None:
+    targets = torch.tensor([[1, 2, -100], [3, -100, -100]])
+    assert _row_weight(nn.CrossEntropyLoss(), targets) == 3.0
+    weight = torch.tensor([1.0, 2.0, 5.0])
+    weighted = nn.CrossEntropyLoss(weight=weight)
+    assert _row_weight(weighted, torch.tensor([0, 1, 1, 2])) == 10.0
+
+
+def test_streaming_validation_does_not_depend_on_batch_size() -> None:
+    model, loss_fn = _TinyLM(), nn.CrossEntropyLoss()
+    one = validate(model, _sequence_loader(1), CPU, loss_fn=loss_fn, metric=PERPLEXITY)
+    four = validate(model, _sequence_loader(4), CPU, loss_fn=loss_fn, metric=PERPLEXITY)
+    ids, targets = next(iter(_sequence_loader(6)))
+    with torch.no_grad():
+        whole = float(loss_fn(model(ids), targets))
+    assert one["loss"] == pytest.approx(four["loss"], rel=1e-6)
+    assert one["loss"] == pytest.approx(whole, rel=1e-6)
+
+
+def test_streaming_validation_reports_exp_of_the_loss() -> None:
+    result = validate(
+        _TinyLM(),
+        _sequence_loader(4),
+        CPU,
+        loss_fn=nn.CrossEntropyLoss(),
+        metric=PERPLEXITY,
+    )
+    assert result["perplexity"] == pytest.approx(math.exp(result["loss"]))
+
+
+def test_streaming_validation_does_not_keep_logits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise AssertionError("logits must not be collected")
+
+    monkeypatch.setattr(training, "_collect", refuse)
+    result = validate(
+        _TinyLM(),
+        _sequence_loader(2),
+        CPU,
+        loss_fn=nn.CrossEntropyLoss(),
+        metric=PERPLEXITY,
+    )
+    assert set(result) == {"loss", "perplexity"}
+
+
+def test_validation_metric_needs_exactly_one_scorer() -> None:
+    with pytest.raises(ValueError):
+        ValidationMetric("neither")
+    with pytest.raises(ValueError):
+        ValidationMetric("both", score=lambda logits, targets: 0.0, from_loss=math.exp)
+
+
+def test_fit_logs_val_perplexity(tmp_path: Path) -> None:
+    model = _TinyLM()
+    optimizer = torch.optim.Adam(model.parameters(), lr=0.1)
+    history = fit(
+        model,
+        _sequence_loader(2),
+        _sequence_loader(3),
+        epochs=2,
+        optimizer=optimizer,
+        scheduler=ReduceLROnPlateau(optimizer),
+        early_stopping=EarlyStopping(patience=5, checkpoint_path=tmp_path / "b.pt"),
+        loss_fn=nn.CrossEntropyLoss(),
+        device=CPU,
+        clip_norm=1.0,
+        metric=PERPLEXITY,
+    )
+    assert len(history) == 2
+    for record in history:
+        assert record.metric_name == "perplexity"
+        assert record.val_metric == pytest.approx(math.exp(record.val_loss))

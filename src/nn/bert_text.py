@@ -31,6 +31,7 @@ from config import (
     NN_REPORT_DIR,
 )
 from nn.device import SEED, seed_everything, select_device
+from nn.hf_models import load_model, load_tokenizer
 from nn.text_data import load_descriptions, split_frame
 from nn.text_training import TEXT_EXPERIMENT_NAME, _indices, label_classes
 from nn.training import (
@@ -135,22 +136,19 @@ def load_pretrained(
 ) -> tuple[BertTextClassifier, PreTrainedTokenizerBase]:
     """Download DistilBERT with a fresh head of `len(classes)` outputs.
 
-    The head is initialised randomly, so the seed is set first.
+    The head is initialised randomly; `load_model` sets the seed first.
     """
-    from transformers import AutoModelForSequenceClassification, AutoTokenizer
+    from transformers import AutoModelForSequenceClassification
 
-    seed_everything(SEED)
-    # use_kernels=False: the default fetches unpinned kernel code from the Hub.
-    model = AutoModelForSequenceClassification.from_pretrained(
+    model = load_model(
+        AutoModelForSequenceClassification,
         BERT_CHECKPOINT,
-        revision=BERT_REVISION,
+        BERT_REVISION,
         num_labels=len(classes),
         id2label=dict(enumerate(classes)),
         label2id={name: i for i, name in enumerate(classes)},
-        use_kernels=False,
     )
-    tokenizer = AutoTokenizer.from_pretrained(BERT_CHECKPOINT, revision=BERT_REVISION)
-    return BertTextClassifier(model), tokenizer
+    return BertTextClassifier(model), load_tokenizer(BERT_CHECKPOINT, BERT_REVISION)
 
 
 def _loader(

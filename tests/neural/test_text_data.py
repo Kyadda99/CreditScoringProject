@@ -13,14 +13,25 @@ from nn.text_data import (
     MIN_CLASS_COUNT,
     OTHER_LABEL,
     clean_description,
+    clean_title,
     load_descriptions,
+    load_titles,
     split_frame,
+    title_splits,
 )
 
 
 def _write_csv(path: Path, rows: list[tuple[str | None, str]]) -> Path:
     frame = pd.DataFrame(rows, columns=["desc", "purpose"])
     frame["loan_amnt"] = 1000
+    frame.to_csv(path, index=False)
+    return path
+
+
+def _write_titled_csv(
+    path: Path, rows: list[tuple[str | None, str | None, str]]
+) -> Path:
+    frame = pd.DataFrame(rows, columns=["desc", "title", "purpose"])
     frame.to_csv(path, index=False)
     return path
 
@@ -217,7 +228,7 @@ def test_text_download_verifies_the_raw_file(
 def test_text_download_reads_a_raw_file_with_the_pinned_hash(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    cached = _write_csv(tmp_path / "raw.csv", [("a text", "car")])
+    cached = _write_titled_csv(tmp_path / "raw.csv", [("a text", "A title", "car")])
     monkeypatch.setattr(text_data, "kaggle_download", lambda *a, **k: cached)
     monkeypatch.setattr(
         text_data, "KAGGLE_FILE_SHA256", hashlib.sha256(cached.read_bytes()).hexdigest()
@@ -225,3 +236,91 @@ def test_text_download_reads_a_raw_file_with_the_pinned_hash(
     dest = tmp_path / "out" / "descriptions.csv"
     assert text_data.download(dest) == dest
     assert dest.exists()
+
+
+def test_clean_title_unescapes_lowercases_and_collapses_whitespace() -> None:
+    assert clean_title("  Debt &amp;  Consolidation ") == "debt & consolidation"
+
+
+def test_load_titles_maps_each_cleaned_text_to_its_first_title(tmp_path: Path) -> None:
+    path = _write_titled_csv(
+        tmp_path / "lc.csv",
+        [
+            ("Pay off cards.", "A", "credit_card"),
+            ("pay off  cards.", "B", "credit_card"),
+        ],
+    )
+    assert load_titles(path)["pay off cards."] == "a"
+
+
+def test_load_titles_drops_empty_titles(tmp_path: Path) -> None:
+    path = _write_titled_csv(
+        tmp_path / "lc.csv",
+        [("one", None, "car"), ("two", "  ", "car"), ("three", "Car", "car")],
+    )
+    assert load_titles(path).to_dict() == {"three": "car"}
+
+
+def test_title_splits_keep_the_classification_texts(tmp_path: Path) -> None:
+    labels = [f"class_{k}" for k in range(4)]
+    rows = [
+        (f"{label} text {i}", f"{label} title {i}", label)
+        for label in labels
+        for i in range(30)
+    ]
+    untitled = {rows[0][0].lower(), rows[45][0].lower()}
+    rows[0] = (rows[0][0], None, rows[0][2])
+    rows[45] = (rows[45][0], "   ", rows[45][2])
+    path = _write_titled_csv(tmp_path / "lc.csv", rows)
+
+    titled = title_splits(path, min_class_count=1)
+    plain = split_frame(load_descriptions(path, min_class_count=1))
+    missing = set()
+    for part in ("train", "val", "test"):
+        kept = list(titled[part]["text"])
+        expected = [t for t in plain[part]["text"] if t not in untitled]
+        assert kept == expected
+        assert list(titled[part].columns) == ["text", "label", "title"]
+        assert titled[part].index.tolist() == list(range(len(kept)))
+        missing |= set(plain[part]["text"]) - set(kept)
+    assert missing == untitled
+
+
+def test_download_keeps_the_title_column(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cached = _write_titled_csv(tmp_path / "raw.csv", [("a text", "A title", "car")])
+    monkeypatch.setattr(text_data, "kaggle_download", lambda *a, **k: cached)
+    monkeypatch.setattr(
+        text_data, "KAGGLE_FILE_SHA256", hashlib.sha256(cached.read_bytes()).hexdigest()
+    )
+    dest = tmp_path / "out" / "descriptions.csv"
+    text_data.download(dest)
+    assert list(pd.read_csv(dest).columns) == ["desc", "title", "purpose"]
+
+
+def test_download_rebuilds_a_file_without_titles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cached = _write_titled_csv(tmp_path / "raw.csv", [("a text", "A title", "car")])
+    monkeypatch.setattr(text_data, "kaggle_download", lambda *a, **k: cached)
+    monkeypatch.setattr(
+        text_data, "KAGGLE_FILE_SHA256", hashlib.sha256(cached.read_bytes()).hexdigest()
+    )
+    dest = tmp_path / "descriptions.csv"
+    _write_csv(dest, [("old text", "car")])
+    text_data.download(dest)
+    assert "title" in pd.read_csv(dest).columns
+
+
+def test_download_keeps_a_file_that_has_titles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(*args: object, **kwargs: object) -> Path:
+        raise AssertionError("download must not run")
+
+    monkeypatch.setattr(text_data, "kaggle_download", fail)
+    dest = _write_titled_csv(tmp_path / "descriptions.csv", [("a", "b", "car")])
+    before = dest.read_bytes()
+    assert text_data.download(dest) == dest
+    assert dest.read_bytes() == before

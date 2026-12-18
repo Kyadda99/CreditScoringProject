@@ -145,3 +145,9 @@ def test_onnx_stays_out_of_nn_and_project() -> None:
 
 def test_export_is_a_default_group() -> None:
     assert "export" in PYPROJECT["tool"]["uv"]["default-groups"]
+
+
+def test_generation_metrics_live_in_the_hf_group() -> None:
+    assert {"sacrebleu", "rouge-score"} <= _names("hf")
+    project = " ".join(PYPROJECT["project"]["dependencies"]).lower()
+    assert "sacrebleu" not in project and "rouge" not in project

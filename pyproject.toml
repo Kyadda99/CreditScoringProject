@@ -56,6 +56,8 @@ cs-nn-export = "nn.export:cli"
 cs-nn-embed = "nn.embeddings:cli"
 cs-detect-layout = "nn.layout_detection:cli"
 cs-train-bert = "nn.bert_text:cli"
+cs-train-lm = "nn.language_model:cli"
+cs-train-title = "nn.title_generation:cli"
 cs-nn-serve = "nn_service.app:main"
 cs-nn-worker = "nn_service.worker:main"
 
@@ -116,8 +118,11 @@ export = [
     "onnxruntime>=1.32.0",
     "onnxscript>=0.7.2",
 ]
-# Hugging Face models for local experiments only; no image installs this group.
+# Hugging Face models and text-generation metrics for local experiments
+# only; no image installs this group.
 hf = [
+    "rouge-score>=0.1.2",
+    "sacrebleu>=2.6.0",
     "transformers>=5.27.1",
 ]
 

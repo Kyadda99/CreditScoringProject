@@ -86,3 +86,46 @@ def image_bytes() -> Callable[..., bytes]:
         return buffer.getvalue()
 
     return make
+
+
+WORD_TOKENS = [
+    "<pad>",
+    "</s>",
+    "<unk>",
+    "i",
+    "need",
+    "loan",
+    "to",
+    "pay",
+    "off",
+    "my",
+    "credit",
+    "card",
+    "debt",
+    "consolidation",
+    "car",
+    "wedding",
+]
+
+
+@pytest.fixture
+def word_tokenizer() -> object:
+    """A whitespace word tokenizer shaped like T5's: pad 0, `</s>` 1 appended."""
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+    from tokenizers.processors import TemplateProcessing
+    from transformers import PreTrainedTokenizerFast
+
+    vocab = {token: index for index, token in enumerate(WORD_TOKENS)}
+    backend = Tokenizer(WordLevel(vocab, unk_token="<unk>"))
+    backend.pre_tokenizer = Whitespace()
+    backend.post_processor = TemplateProcessing(
+        single="$A </s>", special_tokens=[("</s>", vocab["</s>"])]
+    )
+    return PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        pad_token="<pad>",
+        eos_token="</s>",
+        unk_token="<unk>",
+    )

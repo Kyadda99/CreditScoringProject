@@ -4,6 +4,11 @@ A batch is `(inputs, targets)`. `inputs` is either one tensor or a tuple of
 tensors that is unpacked into `model(*inputs)`, which is how a model taking
 `(token_ids, lengths)` fits the same loop as one taking an image batch.
 
+A sequence model returns logits shaped `(batch, vocab, length)` against
+targets `(batch, length)`, with -100 at positions the loss ignores, so plain
+cross-entropy applies; its validation streams over the batches instead of
+keeping every logit.
+
 Training-side only: the plot and MLflow helpers import matplotlib and mlflow
 when called, and serving never imports this module.
 """
@@ -49,15 +54,25 @@ class EpochRecord:
 
 @dataclass(frozen=True)
 class ValidationMetric:
-    """A validation score computed from all logits and targets of an epoch.
+    """A validation score of an epoch, from its logits or from its loss.
+
+    Exactly one of `score` and `from_loss` is set. A `from_loss` metric is
+    computed batch by batch, so the epoch's logits are never held at once.
 
     Attributes:
         name: Metric name; logged as `val_{name}`.
         score: `(logits, targets) -> float`, higher is better.
+        from_loss: Maps the validation loss to the metric.
     """
 
     name: str
-    score: Callable[[Tensor, Tensor], float]
+    score: Callable[[Tensor, Tensor], float] | None = None
+    from_loss: Callable[[float], float] | None = None
+
+    def __post_init__(self) -> None:
+        """Reject a metric with neither or both scorers."""
+        if (self.score is None) == (self.from_loss is None):
+            raise ValueError(f"{self.name}: set exactly one of score and from_loss")
 
 
 def _macro_f1(logits: Tensor, targets: Tensor) -> float:
@@ -73,6 +88,9 @@ def _macro_f1(logits: Tensor, targets: Tensor) -> float:
 
 MACRO_F1 = ValidationMetric("macro_f1", _macro_f1)
 """Default metric of `fit`: argmax over the logits, then macro-F1."""
+
+PERPLEXITY = ValidationMetric("perplexity", from_loss=math.exp)
+"""exp of the mean loss per target token; for language models."""
 
 
 def balanced_class_weights(y: np.ndarray, num_classes: int) -> torch.Tensor:
@@ -245,6 +263,9 @@ def validate(
     metric: ValidationMetric = MACRO_F1,
 ) -> dict[str, float]:
     """Return `{"loss", metric.name}` over every batch of `loader` in one pass."""
+    if metric.from_loss is not None:
+        loss = _streamed_loss(model, loader, device, loss_fn)
+        return {"loss": loss, metric.name: metric.from_loss(loss)}
     logits, targets = _collect(model, loader, device)
     return {
         "loss": float(loss_fn(logits, targets).item()),
@@ -256,13 +277,31 @@ def _row_weight(loss_fn: nn.Module, targets: Tensor) -> float:
     """Denominator a mean-reduced loss used for this batch.
 
     A class-weighted cross-entropy divides by the sum of its rows' class
-    weights, not by the row count; weighting batches by that sum makes the
-    epoch average equal the loss over all rows at once.
+    weights, not by the row count, and every loss skips targets equal to its
+    `ignore_index`; weighting batches by that sum makes the epoch average
+    equal the loss over all rows at once.
     """
+    targets = targets[targets != getattr(loss_fn, "ignore_index", -100)]
     weight = getattr(loss_fn, "weight", None)
     if isinstance(weight, Tensor):
         return float(weight[targets].sum())
-    return float(len(targets))
+    return float(targets.numel())
+
+
+def _streamed_loss(
+    model: nn.Module, loader: Iterable, device: torch.device, loss_fn: nn.Module
+) -> float:
+    """Mean loss over every batch, each weighted by its `_row_weight`."""
+    model.eval()
+    total, denominator = 0.0, 0.0
+    with torch.no_grad():
+        for inputs, targets in loader:
+            targets = targets.to(device)
+            loss = loss_fn(_forward(model, _to_device(inputs, device)), targets)
+            weight = _row_weight(loss_fn, targets)
+            total += loss.item() * weight
+            denominator += weight
+    return total / denominator
 
 
 def _train_epoch(

@@ -1,8 +1,10 @@
 """Lending Club loan descriptions: download, cleaning and splits.
 
 The text model predicts the loan `purpose` the borrower selected from the free
-text they wrote (`desc`). Only `accepted_2007_to_2018Q4.csv.gz` is used, and
-only those two columns; `desc` is populated mainly for loans issued 2007-2014.
+text they wrote (`desc`); the title generator learns the short loan `title`
+the borrower typed from the same text. Only `accepted_2007_to_2018Q4.csv.gz`
+is used, and only those three columns; `desc` is populated mainly for loans
+issued 2007-2014.
 
 Usage:
     uv run cs-nn-download-text
@@ -30,7 +32,9 @@ KAGGLE_FILE = "accepted_2007_to_2018Q4.csv.gz"
 KAGGLE_FILE_SHA256 = "55c16f75120f897683f02e7aabcf080d0e4a20c4832feb1d592cfa941bd62a2d"
 
 TEXT_COLUMN = "desc"
+TITLE_COLUMN = "title"
 LABEL_COLUMN = "purpose"
+RAW_COLUMNS = [TEXT_COLUMN, TITLE_COLUMN, LABEL_COLUMN]
 OTHER_LABEL = "other"
 
 # Classes below this size after deduplication are merged into `other`.
@@ -74,6 +78,11 @@ def clean_description(raw: str) -> str:
     text = _BORROWER_PREFIX.sub(" ", text)
     text = _HTML_TAG.sub(" ", text)
     return _WHITESPACE.sub(" ", text).strip().lower()
+
+
+def clean_title(raw: str) -> str:
+    """Decode HTML entities, collapse whitespace and lowercase a loan title."""
+    return _WHITESPACE.sub(" ", html.unescape(raw)).strip().lower()
 
 
 def load_descriptions(
@@ -136,11 +145,65 @@ def split_frame(df: pd.DataFrame) -> dict[str, pd.DataFrame]:
     }
 
 
+def load_titles(path: Path = DESCRIPTIONS_PATH) -> pd.Series:
+    """Map each cleaned description to the cleaned title of its first row.
+
+    `load_descriptions` keeps the first row of a duplicated text, so the title
+    taken here belongs to that row. Rows whose title is missing or blank are
+    left out.
+
+    Args:
+        path: CSV with the `desc` and `title` columns.
+
+    Returns:
+        Titles indexed by cleaned text.
+    """
+    raw = pd.read_csv(path, usecols=[TEXT_COLUMN, TITLE_COLUMN], dtype=str)
+    raw = raw.dropna(subset=[TEXT_COLUMN])
+    titles = pd.Series(
+        raw[TITLE_COLUMN].fillna("").map(clean_title).to_numpy(),
+        index=raw[TEXT_COLUMN].map(clean_description).to_numpy(),
+    )
+    titles = titles[~titles.index.duplicated(keep="first")]
+    return titles[titles != ""]
+
+
+def title_splits(
+    path: Path = DESCRIPTIONS_PATH, *, min_class_count: int = MIN_CLASS_COUNT
+) -> dict[str, pd.DataFrame]:
+    """Return the classification split with each text's title attached.
+
+    The texts are split exactly as for the classifiers, then rows without a
+    title are dropped, so no text changes part between the two tasks.
+
+    Args:
+        path: CSV with the `desc`, `title` and `purpose` columns.
+        min_class_count: Passed to `load_descriptions`.
+
+    Returns:
+        Frames keyed `train`, `val` and `test` with columns `text`, `label`
+        and `title`, each with a fresh index.
+    """
+    titles = load_titles(path)
+    splits = split_frame(load_descriptions(path, min_class_count=min_class_count))
+    return {
+        name: part.assign(title=part["text"].map(titles))
+        .dropna(subset=["title"])
+        .reset_index(drop=True)
+        for name, part in splits.items()
+    }
+
+
+def _has_titles(path: Path) -> bool:
+    return TITLE_COLUMN in pd.read_csv(path, nrows=0).columns
+
+
 def download(dest: Path = DESCRIPTIONS_PATH) -> Path:
     """Download the accepted-loans file and keep only rows with a description.
 
-    The 1.6 GB CSV is reduced to the two columns the model uses, so later loads
-    take seconds. Text is stored raw; cleaning stays in `load_descriptions`.
+    The 1.6 GB CSV is reduced to the three columns the models use, so later
+    loads take seconds. Text is stored raw; cleaning stays in the loaders. A
+    reduced file written before titles were kept is rebuilt.
 
     Args:
         dest: Where to write the reduced CSV.
@@ -152,8 +215,10 @@ def download(dest: Path = DESCRIPTIONS_PATH) -> Path:
         SystemExit: When Kaggle rejects the request.
     """
     if dest.exists():
-        logger.info("Already present: %s; skipping download.", dest)
-        return dest
+        if _has_titles(dest):
+            logger.info("Already present: %s; skipping download.", dest)
+            return dest
+        logger.info("%s has no %s column; rebuilding it.", dest, TITLE_COLUMN)
 
     logger.info("Downloading %s from %s ...", KAGGLE_FILE, KAGGLE_DATASET)
     # kagglehub caches under the user profile by default, and C: is nearly
@@ -163,7 +228,7 @@ def download(dest: Path = DESCRIPTIONS_PATH) -> Path:
     )
     verify_sha256(cached, KAGGLE_FILE_SHA256)
 
-    frame = pd.read_csv(cached, usecols=[TEXT_COLUMN, LABEL_COLUMN], dtype=str)
+    frame = pd.read_csv(cached, usecols=RAW_COLUMNS, dtype=str)[RAW_COLUMNS]
     frame = frame.dropna(subset=[TEXT_COLUMN])
     dest.parent.mkdir(parents=True, exist_ok=True)
     partial = dest.with_suffix(".part")

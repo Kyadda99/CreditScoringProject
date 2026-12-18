@@ -31,6 +31,7 @@ from config import (
 from nn.device import select_device
 from nn.document_training import DOCUMENT_EXPERIMENT_NAME
 from nn.documents_data import _split_files
+from nn.hf_models import load_model
 from nn.training import mlflow_run
 
 logger = logging.getLogger(__name__)
@@ -213,10 +214,7 @@ def load_detector(
 
     device = device if device is not None else select_device()
     processor = AutoImageProcessor.from_pretrained(checkpoint, revision=revision)
-    # use_kernels=False: the default fetches unpinned kernel code from the Hub.
-    model = AutoModelForObjectDetection.from_pretrained(
-        checkpoint, revision=revision, use_kernels=False
-    )
+    model = load_model(AutoModelForObjectDetection, checkpoint, revision)
     model = model.to(device).eval()
 
     def detect(image: Image.Image) -> list[Detection]:

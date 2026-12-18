@@ -379,7 +379,8 @@ Tabular MLP on the Home Credit test rows (seed 42, best validation epoch):
 - **The annuity gains most:** R2 0.778 against 0.666, MAE 25% lower.
 
 Further experiments, recorded and not served (`cs-compare-mlp`, `cs-tune-text`,
-`cs-nn-export`, `cs-nn-embed`, `cs-detect-layout`, `cs-train-bert`):
+`cs-nn-export`, `cs-nn-embed`, `cs-detect-layout`, `cs-train-bert`,
+`cs-train-lm`, `cs-train-title`):
 
 | Experiment | Result |
 |---|---|
@@ -390,6 +391,8 @@ Further experiments, recorded and not served (`cs-compare-mlp`, `cs-tune-text`,
 | ONNX export, CPU, one thread | onnxruntime predicts the same class as PyTorch on 2,000 test descriptions and 64 test pages; logits differ by at most 5.2e-6 (LSTM) and 3.4e-5 (ResNet18). Median latency per item: LSTM 0.37 ms against 1.04 ms, ResNet18 33.3 ms against 50.2 ms. The files are no smaller: 9.18 MB against the 9.45 MB bundle, which also holds the vocabulary, and 44.8 MB for both ResNet18 files |
 | ResNet18 embeddings (512 values before the classifier) | 64% of each test page's 5 nearest neighbours share its class; per class this ranges from 0.88 (file folder) to 0.34 (scientific report) and follows the per-class F1 (Spearman 0.97) |
 | DistilBERT fine-tuned on the descriptions (same split, loss and early stopping as the LSTM) | accuracy 0.609, macro-F1 0.594, against 0.587 / 0.544 for TF-IDF and 0.560 / 0.508 for the LSTM; the gain is largest in the small classes (vacation, house, moving: about +10 points each over TF-IDF). 67 M parameters, 16 minutes on the GPU for 3 epochs, best at epoch 2 |
+| DistilGPT-2 fine-tuned as a language model of the descriptions (80,006 training texts, next-token prediction) | test perplexity 14.4, against 66.1 for the same model before fine-tuning; samples read like real descriptions but stay on credit cards and repeat stock phrases under greedy decoding (within-text distinct-2 0.87 greedy, 0.98 top-p, 0.99 real texts). 82 M parameters, 58 minutes on the GPU for 3 epochs, still improving at the cap |
+| T5-small fine-tuned to write the loan title from the description (80,006 training pairs, beam search) | ROUGE-1 36.2 and BLEU-2 26.6 on 17,145 test titles, against 33.8 / 22.4 for always writing "debt consolidation" and 48.2 / 33.4 for the loan purpose written as a title; 80% of generated titles are one of two stock titles. Zero-shot, T5 copies the opening words (ROUGE-1 12.9). BLEU over 1- and 2-grams, since titles have two or three words |
 | Page-layout detection (pretrained RT-DETRv2 trained on DocLayNet, 12 test pages, threshold 0.5) | 23 boxes per page; confident on typeset pages (scientific publication 0.89 mean score, advertisement 0.88), least on invoices (0.67) and handwriting (0.65). Forms come out as label-value pairs; a ruled payment grid comes back as both `form` and `table`. No mAP: the pages have no reference boxes |
 
 - **Neither extra capacity nor tuning moves the networks.** On the default
@@ -420,6 +423,8 @@ uv run cs-nn-export               # optional: both networks to ONNX (models/nn/o
 uv run cs-nn-embed                # optional: ResNet18 embeddings of the test pages, nearest neighbours, t-SNE
 uv run cs-detect-layout           # optional: pretrained layout detector on 12 test pages, boxes drawn and counted
 uv run cs-train-bert              # optional: fine-tune DistilBERT on the description split; not served
+uv run cs-train-lm                # optional: fine-tune DistilGPT-2 on the descriptions; perplexity and samples
+uv run cs-train-title             # optional: fine-tune T5-small to write the loan title from the description
 ```
 
 `uv sync` installs PyTorch from the CUDA 13.0 index on Windows and from the
@@ -543,6 +548,8 @@ Where each of the four micro-credentials is shown in this repository.
 | ONNX export and inference benchmark; CNN embeddings | [`src/nn/export.py`](src/nn/export.py), [`src/nn/embeddings.py`](src/nn/embeddings.py) |
 | Object detection with a pretrained model (page layout) | [`src/nn/layout_detection.py`](src/nn/layout_detection.py) |
 | Fine-tuning a pretrained BERT model on text | [`src/nn/bert_text.py`](src/nn/bert_text.py) |
+| Decoder-only language model (DistilGPT-2), perplexity and samples | [`src/nn/language_model.py`](src/nn/language_model.py), [`src/nn/generation.py`](src/nn/generation.py) |
+| Encoder-decoder (T5) generating titles, scored with ROUGE and BLEU | [`src/nn/title_generation.py`](src/nn/title_generation.py), [`src/nn/generation.py`](src/nn/generation.py) |
 | Serving the networks | [`src/nn_service/`](src/nn_service/), the [Neural networks](#neural-networks) section |
 
 ### Implementacja systemow AI
